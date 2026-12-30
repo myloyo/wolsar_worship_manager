@@ -32,22 +32,6 @@ class ConfirmationStatus(StrEnum):
     DECLINED = "declined"
 
 
-class IdentityProvider(StrEnum):
-    TELEGRAM = "telegram"
-    VK = "vk"
-
-
-class RegistrationStep(StrEnum):
-    CHURCH = "church"
-    NAME = "name"
-    BIRTHDAY = "birthday"
-    MINISTRIES = "ministries"
-    ROLES = "roles"
-    CONSENT = "consent"
-    REVIEW = "review"
-    COMPLETED = "completed"
-
-
 class InvitationStatus(StrEnum):
     INVITED = "invited"
     ACCEPTED = "accepted"

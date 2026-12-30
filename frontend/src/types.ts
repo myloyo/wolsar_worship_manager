@@ -10,6 +10,8 @@ export type Profile = {
   name: string;
   surname: string;
   birthday_date: string | null;
+  avatar_url?: string | null;
+  cover_url?: string | null;
   ministries: Ministry[];
 };
 export type Role = {
@@ -24,6 +26,7 @@ export type Member = {
   surname: string;
   access_level: string;
   roles: Role[];
+  avatar_url?: string | null;
   notification_status?: "enabled" | "needs_setup" | "needs_check";
   notifications_checked_at?: string | null;
 };
@@ -40,6 +43,7 @@ export type CalendarEvent = {
   songs_text?: string;
   clothing_text?: string;
   content_revision?: number;
+  revision?: string | null;
   event_id: number;
   event_name: string;
   starts_at: string;
@@ -49,25 +53,4 @@ export type CalendarEvent = {
   rehearsal_reminder_at: string | null;
   song_ids: number[];
   role_slots: Slot[];
-};
-export type PlannedEvent = {
-  existing_event_id: number | null;
-  event_name: string;
-  starts_at: string;
-  additional_info: string | null;
-  assignments: { ministry_role_id: number; user_ministry_role_id: number }[];
-  extra_role_ids?: number[];
-};
-export type Proposal = {
-  reply: string;
-  warnings: string[];
-  events: PlannedEvent[];
-};
-export type ChatSession = {
-  id: string;
-  month: string;
-  revision: number;
-  messages: { role: string; content: string }[];
-  proposal: Proposal | null;
-  attachment_count: number;
 };

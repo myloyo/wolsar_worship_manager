@@ -1,4 +1,5 @@
 import re
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field, SecretStr, field_validator
@@ -28,6 +29,22 @@ class CredentialsUpdate(PasswordRegistration):
 class CredentialsRead(BaseModel):
     login: str | None
     has_password: bool
+
+
+class PasswordReset(BaseModel):
+    code: SecretStr = Field(min_length=43, max_length=43)
+    password: SecretStr = Field(min_length=10, max_length=128)
+    login: str | None = Field(default=None, max_length=64)
+
+    @field_validator("login")
+    @classmethod
+    def normalize_login(cls, value: str | None) -> str | None:
+        return PasswordLogin.normalize_login(value) if value is not None else None
+
+
+class PasswordResetLink(BaseModel):
+    url: str
+    expires_at: datetime
 
 
 class SiteRegistration(PasswordRegistration):

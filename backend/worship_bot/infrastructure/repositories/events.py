@@ -12,6 +12,7 @@ from worship_bot.application.commands import (
     NewEventRoleSlot,
     NewEventSeries,
 )
+from worship_bot.domain.calendar_dates import as_utc
 from worship_bot.domain.entities import (
     ChurchMinistry,
     Event,
@@ -110,6 +111,16 @@ class SqlScheduleRepository:
 
 
 class SqlEventCalendarRepository:
+    async def lock_ministry(self, ministry_id: int) -> bool:
+        return (
+            await self.session.scalar(
+                select(ChurchMinistryRecord.id)
+                .where(ChurchMinistryRecord.id == ministry_id)
+                .with_for_update()
+            )
+            is not None
+        )
+
     async def default_role_slots(self, church_ministry_id: int) -> tuple[EventRoleSlotRequest, ...]:
         ministry = await self.get_church_ministry(church_ministry_id)
         if ministry is None or ministry.ministry_type_code != "worship":
@@ -215,17 +226,30 @@ class SqlEventCalendarRepository:
         series: NewEventSeries,
         occurrence_dates: tuple[datetime, ...],
     ) -> list[EventCalendarItem]:
+        event_ids = await self.stage_event_series(series, occurrence_dates)
+        await self.session.commit()
+        return await self.load_calendar_items(event_ids)
+
+    async def stage_event_series(
+        self, series: NewEventSeries, occurrence_dates: tuple[datetime, ...]
+    ) -> tuple[int, ...]:
         from worship_bot.domain.event_kinds import infer_event_kind
         from worship_bot.infrastructure.repositories.event_preferences import require_role_eligible
 
         kind = series.event_kind or infer_event_kind(series.event_name)
-        for slot in series.role_slots:
-            if slot.user_ministry_role_id is not None:
-                await require_role_eligible(self.session, slot.user_ministry_role_id, kind)
+        role_ids = sorted(
+            {
+                slot.user_ministry_role_id
+                for slot in series.role_slots
+                if slot.user_ministry_role_id is not None
+            }
+        )
+        for role_id in role_ids:
+            await require_role_eligible(self.session, role_id, kind)
         series_record = EventSeriesRecord(
             church_ministry_id=series.church_ministry_id,
             event_name=series.event_name,
-            starts_at=series.starts_at,
+            starts_at=as_utc(series.starts_at),
             timezone=series.timezone,
             recurrence_rule=series.recurrence_rule,
             repeats_until=series.repeats_until,
@@ -260,7 +284,7 @@ class SqlEventCalendarRepository:
                 additional_info=series.additional_info,
                 event_kind=kind,
             )
-            for event_date in occurrence_dates
+            for event_date in map(as_utc, occurrence_dates)
         ]
         self.session.add_all(event_records)
         await self.session.flush()
@@ -286,8 +310,7 @@ class SqlEventCalendarRepository:
         await self.session.flush()
         for event in event_records:
             await queue_event_reminders(self.session, event.id)
-        await self.session.commit()
-        return await self.load_calendar_items(tuple(event.id for event in event_records))
+        return tuple(event.id for event in event_records)
 
     async def list_calendar_events(
         self, start: datetime, end: datetime, church_ministry_id: int | None
@@ -407,6 +430,7 @@ class SqlEventCalendarRepository:
                     songs_text=event.songs_text,
                     clothing_text=event.clothing_text,
                     content_revision=event.content_revision,
+                    updated_at=event.updated_at,
                     rehearsal_at=event.rehearsal_at,
                     event_reminder_at=event.event_reminder_at,
                     rehearsal_reminder_at=event.rehearsal_reminder_at,

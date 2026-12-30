@@ -10,8 +10,6 @@ from worship_bot.application.commands import (
     NewEventRoleSlot,
     NewEventSeries,
     NewParticipant,
-    RegistrationMinistry,
-    StartRegistration,
 )
 from worship_bot.domain.entities import (
     Church,
@@ -26,9 +24,8 @@ from worship_bot.domain.entities import (
     MinistryRoleDefinition,
     MinistryType,
     Participant,
-    RegistrationDraft,
 )
-from worship_bot.domain.enums import ConfirmationStatus, IdentityProvider, RegistrationStep
+from worship_bot.domain.enums import ConfirmationStatus
 
 
 class ParticipantRepository(Protocol):
@@ -187,38 +184,6 @@ class EventLifecycleRepository(Protocol):
     async def song_ids_exist(self, song_ids: tuple[int, ...]) -> bool: ...
 
 
-class IdentityRepository(Protocol):
-    async def start_registration(self, command: StartRegistration) -> RegistrationDraft: ...
-
-    async def external_account_exists(
-        self,
-        provider: IdentityProvider,
-        external_user_id: str,
-    ) -> bool: ...
-
-    async def get_registration_draft(
-        self,
-        draft_id: int,
-        provider: IdentityProvider,
-        external_user_id: str,
-    ) -> RegistrationDraft | None: ...
-
-    async def save_registration_step(
-        self,
-        draft: RegistrationDraft,
-        step: RegistrationStep,
-        data: dict[str, object],
-    ) -> RegistrationDraft: ...
-
-    async def complete_registration(self, draft: RegistrationDraft) -> int: ...
-
-    async def get_user_id_for_external_account(
-        self,
-        provider: IdentityProvider,
-        external_user_id: str,
-    ) -> int | None: ...
-
-
 class MinistryRepository(Protocol):
     async def list_catalog(self) -> list[MinistryType]: ...
 
@@ -227,6 +192,10 @@ class MinistryRepository(Protocol):
     async def get_church_ministry(self, church_ministry_id: int) -> ChurchMinistry | None: ...
 
     async def add_to_church(self, church_id: int, ministry_type_id: int) -> ChurchMinistry: ...
+
+    async def create_church_team(
+        self, church_id: int, name: str, actor_user_id: int
+    ) -> ChurchMinistry: ...
 
     async def church_ministry_exists(self, church_id: int, church_ministry_id: int) -> bool: ...
 
@@ -252,13 +221,6 @@ class MinistryRepository(Protocol):
         name: str,
         created_by_user_id: int | None,
     ) -> MinistryRoleDefinition: ...
-
-    async def add_user_memberships(
-        self,
-        user_id: int,
-        church_id: int,
-        ministries: tuple[RegistrationMinistry, ...],
-    ) -> None: ...
 
     async def access_level(self, user_id: int, church_ministry_id: int) -> str | None: ...
 

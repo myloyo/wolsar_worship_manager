@@ -2,7 +2,17 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from sqlalchemy import JSON, Boolean, Date, DateTime, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    Integer,
+    LargeBinary,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from worship_bot.infrastructure.models.base import Base, utc_now
@@ -45,6 +55,7 @@ class UserRecord(Base):
     birthday_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     system_role: Mapped[str] = mapped_column(String(32), default="member")
     consent_approved: Mapped[bool] = mapped_column(Boolean, default=False)
+    auth_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
@@ -66,6 +77,16 @@ class UserWorshipAssignmentRecord(Base):
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
     )
     user: Mapped[UserRecord] = relationship(back_populates="worship_roles")
+
+
+class ProfileImageRecord(Base):
+    __tablename__ = "profile_images"
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    kind: Mapped[str] = mapped_column(String(8), primary_key=True)
+    content: Mapped[bytes] = mapped_column(LargeBinary)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
 class ExternalAccountRecord(Base):

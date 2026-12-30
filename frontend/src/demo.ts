@@ -17,7 +17,6 @@ export const demoProfile: Profile = {
         "self_signup",
         "manage_events",
         "manage_assignments",
-        "use_assistant",
         "manage_members",
       ],
     },

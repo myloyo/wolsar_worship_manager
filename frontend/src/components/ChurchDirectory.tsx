@@ -10,7 +10,7 @@ import {
   Space,
   Tag,
 } from "antd";
-import { ReloadOutlined } from "@ant-design/icons";
+import { PlusOutlined, ReloadOutlined } from "@ant-design/icons";
 import { api, json } from "../api";
 
 type Team = {
@@ -20,19 +20,30 @@ type Team = {
   decision_note: string | null;
   roles: { id: number; name: string }[];
 };
-type Church = { id: number; name: string; teams: Team[] };
+type Church = {
+  id: number;
+  name: string;
+  teams: Team[];
+  can_create_team?: boolean;
+};
 export default function ChurchDirectory({
   demo,
   onRefreshProfile,
+  onTeamCreated,
 }: {
   demo: boolean;
   onRefreshProfile: () => Promise<void>;
+  onTeamCreated: (teamId: number) => Promise<void>;
 }) {
   const [churches, setChurches] = useState<Church[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<Team | null>(null);
   const [form] = Form.useForm();
+  const [teamChurch, setTeamChurch] = useState<Church | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState("");
+  const [teamForm] = Form.useForm<{ name: string }>();
   const load = async () => {
     setBusy(true);
     setError("");
@@ -67,6 +78,25 @@ export default function ChurchDirectory({
   useEffect(() => {
     void load();
   }, [demo]);
+  const createTeam = async ({ name }: { name: string }) => {
+    if (!teamChurch || creating) return;
+    setCreating(true);
+    setCreateError("");
+    try {
+      const team = await api<{ id: number }>(
+        `/portal/churches/${teamChurch.id}/teams`,
+        json("POST", { name: name.trim() }),
+      );
+      setTeamChurch(null);
+      await onTeamCreated(team.id);
+    } catch (error) {
+      setCreateError(
+        error instanceof Error ? error.message : "Не удалось создать команду",
+      );
+    } finally {
+      setCreating(false);
+    }
+  };
   const apply = async () => {
     if (!selected) return;
     const values = await form.validateFields();
@@ -125,6 +155,20 @@ export default function ChurchDirectory({
         {churches.map((church) => (
           <section className="panel directory-church" key={church.id}>
             <h2>{church.name}</h2>
+            {church.can_create_team && (
+              <Button
+                type="primary"
+                icon={<PlusOutlined />}
+                style={{ marginBottom: 16 }}
+                onClick={() => {
+                  teamForm.resetFields();
+                  setCreateError("");
+                  setTeamChurch(church);
+                }}
+              >
+                Добавить команду
+              </Button>
+            )}
             {!church.teams.length && (
               <p className="subtle">Команды пока не добавлены.</p>
             )}
@@ -166,6 +210,37 @@ export default function ChurchDirectory({
           </section>
         ))}
       </div>
+      <Modal
+        title="Добавить команду"
+        open={!!teamChurch}
+        onCancel={() => setTeamChurch(null)}
+        onOk={() => teamForm.submit()}
+        confirmLoading={creating}
+        closable={!creating}
+        maskClosable={!creating}
+        cancelButtonProps={{ disabled: creating }}
+        okText="Создать"
+        cancelText="Отмена"
+      >
+        <p className="subtle">{teamChurch?.name}</p>
+        <Form
+          form={teamForm}
+          name="create_team"
+          layout="vertical"
+          onFinish={createTeam}
+        >
+          <Form.Item
+            name="name"
+            label="Название команды"
+            rules={[
+              { required: true, whitespace: true, message: "Введите название" },
+            ]}
+          >
+            <Input maxLength={150} disabled={creating} />
+          </Form.Item>
+        </Form>
+        {createError && <Alert type="error" message={createError} showIcon />}
+      </Modal>
       <Modal
         title={`Заявка в служение «${selected?.name || ""}»`}
         open={!!selected}

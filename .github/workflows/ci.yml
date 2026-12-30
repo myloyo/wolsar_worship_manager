@@ -25,8 +25,8 @@ jobs:
       - name: Validate production configuration
         run: |
           cp deploy/env.production.example .env
-          TELEGRAM_BOT_TOKEN=ci-placeholder docker compose -f compose.production.yaml config --quiet
-          TELEGRAM_BOT_TOKEN=ci-placeholder docker compose -f compose.production.yaml -f compose.server-build.yaml config --quiet
+          docker compose -f compose.production.yaml config --quiet
+          docker compose -f compose.production.yaml -f compose.server-build.yaml config --quiet
   backend:
     runs-on: ubuntu-latest
     defaults:
@@ -53,8 +53,8 @@ jobs:
           python-version: '3.12'
       - run: pip install poetry==2.3.3
       - run: poetry install --with dev --no-interaction
-      - run: poetry run ruff check --config pyproject.toml worship_bot tests migrations ../bot_service ../deploy
-      - run: poetry run ruff format --check --config pyproject.toml worship_bot tests migrations ../bot_service ../deploy
+      - run: poetry run ruff check --config pyproject.toml worship_bot tests migrations ../deploy
+      - run: poetry run ruff format --check --config pyproject.toml worship_bot tests migrations ../deploy
       - run: poetry run mypy
       - run: poetry run alembic upgrade head
       - run: poetry run pytest -q
@@ -91,9 +91,7 @@ jobs:
           - name: frontend
             context: frontend
             file: frontend/Dockerfile
-          - name: bot
-            context: .
-            file: bot_service/Dockerfile
+            build_args: VITE_OFFICE_URL=/office/
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -108,5 +106,6 @@ jobs:
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
+          build-args: ${{ matrix.build_args }}
           push: true
           tags: ${{ env.PREFIX }}/${{ matrix.name }}:main,${{ env.PREFIX }}/${{ matrix.name }}:${{ github.sha }}

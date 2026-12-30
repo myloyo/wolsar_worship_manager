@@ -1,9 +1,15 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from worship_bot.application.exceptions import AccessDeniedError, EventSeriesValidationError
+from worship_bot.application.commands import EditEventDetails
+from worship_bot.application.exceptions import (
+    AccessDeniedError,
+    EventDetailsConflictError,
+    EventSeriesValidationError,
+)
+from worship_bot.domain.calendar_dates import as_utc
 from worship_bot.domain.event_kinds import role_allows_event
 from worship_bot.infrastructure.models import (
     EventRecord,
@@ -12,7 +18,10 @@ from worship_bot.infrastructure.models import (
     MinistryRoleRecord,
     UserMinistryRoleRecord,
 )
-from worship_bot.infrastructure.notification_queue import queue_content_update
+from worship_bot.infrastructure.notification_queue import (
+    queue_content_update,
+    queue_event_reminders,
+)
 
 
 async def require_role_eligible(session: AsyncSession, role_id: int, event_kind: str) -> None:
@@ -23,6 +32,19 @@ async def require_role_eligible(session: AsyncSession, role_id: int, event_kind:
         raise EventSeriesValidationError(
             "Для этой роли участнику не разрешён выбранный вид собрания"
         )
+
+
+def reschedule_reminder(
+    enabled: bool,
+    starts_at: datetime | None,
+    previous_start: datetime | None,
+    previous_reminder: datetime | None,
+) -> datetime | None:
+    if not enabled or starts_at is None:
+        return None
+    if previous_start is None or previous_reminder is None:
+        return starts_at - timedelta(days=1)
+    return previous_reminder + (as_utc(starts_at) - as_utc(previous_start))
 
 
 class SqlEventPreferencesRepository:
@@ -111,6 +133,44 @@ class SqlEventPreferencesRepository:
         await queue_content_update(self.session, event)
         await self.session.commit()
 
+    async def stage_event_details(self, event: EventRecord, details: EditEventDetails) -> None:
+        if as_utc(event.updated_at) != as_utc(details.revision):
+            raise EventDetailsConflictError(
+                "Событие уже изменилось. Закройте форму и откройте её снова"
+            )
+        now = datetime.now(UTC)
+        starts_at = as_utc(details.starts_at)
+        rehearsal_at = as_utc(details.rehearsal_at) if details.rehearsal_at is not None else None
+        previous_rehearsal = as_utc(event.rehearsal_at) if event.rehearsal_at is not None else None
+        start_changed = starts_at != as_utc(event.event_date)
+        rehearsal_changed = rehearsal_at != previous_rehearsal
+        if start_changed and starts_at <= now:
+            raise EventSeriesValidationError("Дата и время события должны быть в будущем")
+        if (
+            (start_changed or rehearsal_changed)
+            and rehearsal_at is not None
+            and rehearsal_at >= starts_at
+        ):
+            raise EventSeriesValidationError("Репетиция должна начинаться до события")
+        if start_changed or event.event_kind != details.event_kind:
+            await self.stage_event_kind(event, details.event_kind)
+
+        event.event_reminder_at = reschedule_reminder(
+            details.remind_event, starts_at, event.event_date, event.event_reminder_at
+        )
+        event.rehearsal_reminder_at = reschedule_reminder(
+            details.remind_rehearsal, rehearsal_at, event.rehearsal_at, event.rehearsal_reminder_at
+        )
+        event.event_name = details.event_name
+        event.additional_info = details.additional_info or None
+        if start_changed:
+            event.event_date = starts_at
+        if rehearsal_changed:
+            event.rehearsal_at = rehearsal_at
+        if self.session.is_modified(event):
+            await self.session.flush()
+            await queue_event_reminders(self.session, event.id, after=now)
+
     async def set_event_kind(self, event_id: int, user_id: int, kind: str) -> None:
         from worship_bot.infrastructure.repositories.portal import SqlPortalRepository
 
@@ -122,14 +182,20 @@ class SqlEventPreferencesRepository:
         await SqlPortalRepository(self.session).require_permission(
             user_id, event.church_ministry_id, "manage_events"
         )
+        await self.stage_event_kind(event, kind)
+        await self.session.commit()
+
+    async def stage_event_kind(self, event: EventRecord, kind: str) -> None:
         roles = await self.session.scalars(
-            select(EventRoleSlotRecord.user_ministry_role_id).where(
-                EventRoleSlotRecord.event_id == event_id,
+            select(EventRoleSlotRecord.user_ministry_role_id)
+            .where(
+                EventRoleSlotRecord.event_id == event.id,
                 EventRoleSlotRecord.user_ministry_role_id.is_not(None),
             )
+            .distinct()
+            .order_by(EventRoleSlotRecord.user_ministry_role_id)
         )
         for role_id in roles:
             if role_id is not None:
                 await require_role_eligible(self.session, role_id, kind)
         event.event_kind = kind
-        await self.session.commit()

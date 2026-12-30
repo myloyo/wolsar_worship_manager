@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from datetime import date, datetime
 
-from worship_bot.domain.enums import IdentityProvider, RegistrationStep, WorshipRole
+from worship_bot.domain.enums import WorshipRole
 
 
 @dataclass
@@ -91,29 +91,19 @@ class SetEventSchedule:
 
 
 @dataclass
+class EditEventDetails:
+    revision: datetime
+    event_name: str
+    event_kind: str
+    starts_at: datetime
+    rehearsal_at: datetime | None
+    additional_info: str | None
+    remind_event: bool
+    remind_rehearsal: bool
+
+
+@dataclass
 class EditEventSongs:
     event_id: int
     song_ids: tuple[int, ...]
     comment: str | None = None
-
-
-@dataclass
-class StartRegistration:
-    provider: IdentityProvider
-    external_user_id: str
-    external_username: str | None
-
-
-@dataclass
-class AdvanceRegistration:
-    draft_id: int
-    provider: IdentityProvider
-    external_user_id: str
-    step: RegistrationStep
-    answers: dict[str, object]
-
-
-@dataclass
-class RegistrationMinistry:
-    church_ministry_id: int
-    role_names: tuple[str, ...]

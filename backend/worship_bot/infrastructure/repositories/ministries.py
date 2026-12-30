@@ -5,12 +5,12 @@ from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from worship_bot.application.commands import RegistrationMinistry
 from worship_bot.domain.entities import ChurchMinistry, MinistryRoleDefinition, MinistryType
 from worship_bot.domain.worship_roles import WORSHIP_ROLES
 from worship_bot.infrastructure.models import (
     ChurchMembershipRecord,
     ChurchMinistryRecord,
+    ChurchRecord,
     MinistryMembershipRecord,
     MinistryRoleRecord,
     MinistryTypeRecord,
@@ -79,22 +79,31 @@ class SqlMinistryRepository:
         )
 
     async def add_to_church(self, church_id: int, ministry_type_id: int) -> ChurchMinistry:
-        existing = await self.session.scalar(
-            select(ChurchMinistryRecord).where(
-                ChurchMinistryRecord.church_id == church_id,
-                ChurchMinistryRecord.ministry_type_id == ministry_type_id,
-            )
-        )
-        if existing is None:
-            existing = ChurchMinistryRecord(
-                church_id=church_id,
-                ministry_type_id=ministry_type_id,
-            )
-            self.session.add(existing)
-            await self.session.flush()
         ministry_type = await self.session.get(MinistryTypeRecord, ministry_type_id)
         if ministry_type is None:
             raise LookupError(ministry_type_id)
+        team = await self.ensure_church_team(church_id, ministry_type)
+        await self.session.commit()
+        return self.map_church_ministry(team, ministry_type)
+
+    async def ensure_church_team(
+        self, church_id: int, ministry_type: MinistryTypeRecord, *, require_new: bool = False
+    ) -> ChurchMinistryRecord:
+        existing = await self.session.scalar(
+            select(ChurchMinistryRecord).where(
+                ChurchMinistryRecord.church_id == church_id,
+                ChurchMinistryRecord.ministry_type_id == ministry_type.id,
+            )
+        )
+        if existing is not None and require_new:
+            raise ValueError("В этой церкви уже есть команда с таким названием")
+        if existing is None:
+            existing = ChurchMinistryRecord(
+                church_id=church_id,
+                ministry_type_id=ministry_type.id,
+            )
+            self.session.add(existing)
+            await self.session.flush()
         if ministry_type.code == "worship" or ministry_type.name.casefold() == "прославление":
             roles = list(
                 await self.session.scalars(
@@ -114,8 +123,36 @@ class SqlMinistryRepository:
                             name=name,
                         )
                     )
+        return existing
+
+    async def create_church_team(
+        self, church_id: int, name: str, actor_user_id: int
+    ) -> ChurchMinistry:
+        church = await self.session.get(ChurchRecord, church_id, with_for_update=True)
+        if church is None:
+            raise LookupError(church_id)
+        code = self.slug(name)
+        query = select(MinistryTypeRecord).where(
+            (func.lower(MinistryTypeRecord.name) == name.lower())
+            | (MinistryTypeRecord.code == code)
+        )
+        ministry_type = await self.session.scalar(query)
+        if ministry_type is None:
+            await self.session.execute(
+                insert(MinistryTypeRecord)
+                .values(code=code, name=name, created_by_user_id=actor_user_id)
+                .on_conflict_do_nothing()
+            )
+            ministry_type = (await self.session.execute(query)).scalar_one()
+        team = await self.ensure_church_team(church_id, ministry_type, require_new=True)
+        self.session.add(
+            MinistryMembershipRecord(
+                church_ministry_id=team.id, user_id=actor_user_id, access_level="admin"
+            )
+        )
+        item = self.map_church_ministry(team, ministry_type)
         await self.session.commit()
-        return self.map_church_ministry(existing, ministry_type)
+        return item
 
     async def get_catalog_type_by_name(self, name: str) -> MinistryType | None:
         record = await self.session.scalar(
@@ -181,62 +218,6 @@ class SqlMinistryRepository:
         await self.session.commit()
         await self.session.refresh(record)
         return self.map_role(record)
-
-    async def add_user_memberships(
-        self,
-        user_id: int,
-        church_id: int,
-        ministries: tuple[RegistrationMinistry, ...],
-    ) -> None:
-        church_membership = await self.session.scalar(
-            select(ChurchMembershipRecord).where(
-                ChurchMembershipRecord.user_id == user_id,
-                ChurchMembershipRecord.church_id == church_id,
-            )
-        )
-        if church_membership is None:
-            church_membership = ChurchMembershipRecord(church_id=church_id, user_id=user_id)
-            self.session.add(church_membership)
-            await self.session.flush()
-
-        for ministry in ministries:
-            church_ministry = await self.session.get(
-                ChurchMinistryRecord, ministry.church_ministry_id
-            )
-            if church_ministry is None or church_ministry.church_id != church_id:
-                raise LookupError(ministry.church_ministry_id)
-            ministry_membership = await self.session.scalar(
-                select(MinistryMembershipRecord).where(
-                    MinistryMembershipRecord.church_ministry_id == ministry.church_ministry_id,
-                    MinistryMembershipRecord.user_id == user_id,
-                )
-            )
-            if ministry_membership is None:
-                ministry_membership = MinistryMembershipRecord(
-                    church_ministry_id=ministry.church_ministry_id,
-                    user_id=user_id,
-                )
-                self.session.add(ministry_membership)
-                await self.session.flush()
-            for role_name in ministry.role_names:
-                role = await self.get_role_by_name(ministry.church_ministry_id, role_name)
-                if role is None:
-                    raise LookupError(role_name)
-                existing = await self.session.scalar(
-                    select(UserMinistryRoleRecord.id).where(
-                        UserMinistryRoleRecord.ministry_membership_id == ministry_membership.id,
-                        UserMinistryRoleRecord.ministry_role_id == role.id,
-                    )
-                )
-                if existing is None:
-                    self.session.add(
-                        UserMinistryRoleRecord(
-                            church_membership_id=church_membership.id,
-                            ministry_membership_id=ministry_membership.id,
-                            ministry_role_id=role.id,
-                        )
-                    )
-        await self.session.flush()
 
     async def access_level(self, user_id: int, church_ministry_id: int) -> str | None:
         system_role = await self.session.scalar(

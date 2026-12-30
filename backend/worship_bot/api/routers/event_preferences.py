@@ -5,6 +5,7 @@ from sqlalchemy import select
 
 from worship_bot.api.event_preference_schemas import (
     EventContentUpdate,
+    EventDetailsUpdate,
     EventKindUpdate,
     EventNotificationUpdate,
     RoleEventKinds,
@@ -12,7 +13,12 @@ from worship_bot.api.event_preference_schemas import (
 from worship_bot.api.handlers.events import map_calendar_item
 from worship_bot.api.routers.portal import CurrentUser, Session, require_portal_permission
 from worship_bot.api.schemas import EventCalendarItemRead
-from worship_bot.application.exceptions import AccessDeniedError
+from worship_bot.application.commands import EditEventDetails
+from worship_bot.application.exceptions import (
+    AccessDeniedError,
+    EventDetailsConflictError,
+    EventSeriesValidationError,
+)
 from worship_bot.infrastructure.event_notifications import event_recipients
 from worship_bot.infrastructure.models import EventNotificationPreferenceRecord, EventRecord
 from worship_bot.infrastructure.notification_queue import queue_event_reminders
@@ -42,6 +48,25 @@ async def event_details(
     await accessible_event(event_id, user_id, session)
     items = await SqlEventCalendarRepository(session).load_calendar_items((event_id,))
     return map_calendar_item(items[0])
+
+
+@router.put("/portal/events/{event_id}", response_model=EventCalendarItemRead)
+async def update_event(
+    event_id: int, payload: EventDetailsUpdate, user_id: CurrentUser, session: Session
+) -> EventCalendarItemRead:
+    event = await accessible_event(event_id, user_id, session, "manage_events")
+    try:
+        await SqlEventPreferencesRepository(session).stage_event_details(
+            event, EditEventDetails(**payload.model_dump())
+        )
+    except EventDetailsConflictError as error:
+        raise HTTPException(409, str(error)) from error
+    except EventSeriesValidationError as error:
+        raise HTTPException(422, str(error)) from error
+    items = await SqlEventCalendarRepository(session).load_calendar_items((event_id,))
+    result = map_calendar_item(items[0])
+    await session.commit()
+    return result
 
 
 @router.delete("/portal/events/{event_id}", status_code=204)

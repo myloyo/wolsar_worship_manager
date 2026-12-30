@@ -93,6 +93,13 @@ class EventCalendarService:
         self.repository = repository
 
     async def create_series(self, series: NewEventSeries) -> list[EventCalendarItem]:
+        series = await self.prepare_series(series)
+        occurrence_dates = self.expand_occurrences(series)
+        if any(occurrence <= datetime.now(UTC) for occurrence in occurrence_dates):
+            raise EventSeriesValidationError("Дата и время события должны быть в будущем")
+        return await self.repository.create_event_series(series, occurrence_dates)
+
+    async def prepare_series(self, series: NewEventSeries) -> NewEventSeries:
         ministry = await self.repository.get_church_ministry(series.church_ministry_id)
         if ministry is None:
             raise ChurchMinistryNotFoundError(series.church_ministry_id)
@@ -110,10 +117,7 @@ class EventCalendarService:
                 raise EventSeriesValidationError("Song IDs must be unique")
             if not await self.repository.song_ids_exist(series.song_ids):
                 raise EventSeriesValidationError("A selected song does not exist")
-        occurrence_dates = self.expand_occurrences(series)
-        if any(occurrence <= datetime.now(UTC) for occurrence in occurrence_dates):
-            raise EventSeriesValidationError("Дата и время события должны быть в будущем")
-        return await self.repository.create_event_series(series, occurrence_dates)
+        return series
 
     async def complete_role_slots(
         self, ministry_id: int, slots: tuple[EventRoleSlotRequest, ...]

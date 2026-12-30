@@ -44,6 +44,10 @@ services:
   frontend:
     image: ${IMAGE_PREFIX:-worship-production}/frontend:${IMAGE_TAG:-main}
     restart: unless-stopped
+    networks:
+      default:
+        aliases:
+          - worship-frontend
     depends_on:
       api:
         condition: service_healthy
@@ -61,24 +65,6 @@ services:
     depends_on:
       api:
         condition: service_healthy
-
-  bot:
-    logging: *service-logging
-    image: ${IMAGE_PREFIX:-worship-production}/bot:${IMAGE_TAG:-main}
-    environment:
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env}
-      BOT_SERVICE_TOKEN: ${BOT_SERVICE_TOKEN:?Set BOT_SERVICE_TOKEN in .env}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      PYTHONUNBUFFERED: "1"
-      BACKEND_URL: http://api:8000/api/v1
-      OFFSET_FILE: /data/offset.txt
-      WEB_URL: ${WEB_URL:-http://localhost:8080}
-    volumes:
-      - bot_data:/data
-    depends_on:
-      api:
-        condition: service_healthy
-    restart: unless-stopped
 
   gateway:
     image: caddy:2-alpine
@@ -101,4 +87,3 @@ volumes:
   caddy_data:
   caddy_config:
   postgres_data:
-  bot_data:

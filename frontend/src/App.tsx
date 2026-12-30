@@ -8,6 +8,7 @@ import ChurchDirectory from "./components/ChurchDirectory";
 import MembershipApplications from "./components/MembershipApplications";
 import type { RegistrationValues } from "./components/RegisterForm";
 import EventCreate from "./components/EventCreate";
+import AssignmentDraft from "./components/AssignmentDraft";
 import type { EventDraft } from "./eventTemplates";
 import { disableNotifications, syncNotifications } from "./notifications";
 import MinistryRoles from "./components/MinistryRoles";
@@ -25,6 +26,7 @@ import {
   Button,
   DatePicker,
   Empty,
+  Grid,
   Select,
   Segmented,
   Space,
@@ -34,6 +36,7 @@ import {
   message,
 } from "antd";
 import {
+  BankOutlined,
   CalendarOutlined,
   CheckCircleOutlined,
   LeftOutlined,
@@ -43,8 +46,9 @@ import {
 } from "@ant-design/icons";
 import dayjs from "dayjs";
 import "dayjs/locale/ru";
-import Assistant from "./Assistant";
+import MemberPasswordReset from "./components/MemberPasswordReset";
 import { api, json } from "./api";
+import { serviceDate, serviceNow, serviceWallTime } from "./calendarDates";
 import { accessNames, hasPermission } from "./permissions";
 import { demoEvents, demoMembers, demoProfile } from "./demo";
 import type { CalendarEvent, Member, Profile, Slot } from "./types";
@@ -57,11 +61,16 @@ export default function App() {
   const [demo, setDemo] = useState(
     new URLSearchParams(location.search).has("demo"),
   );
+  const [reset, setReset] = useState(() => {
+    const params = new URLSearchParams(location.hash.slice(1));
+    const code = params.get("reset");
+    return code ? { code, needsLogin: params.get("setup") === "1" } : null;
+  });
   const [profile, setProfile] = useState<Profile | null>(null);
   const [ministryId, setMinistryId] = useState<number>();
   const [members, setMembers] = useState<Member[]>([]);
   const [events, setEvents] = useState<CalendarEvent[]>([]);
-  const [month, setMonth] = useState(dayjs().startOf("month"));
+  const [month, setMonth] = useState(() => serviceNow().startOf("month"));
   const [tab, setTab] = useState(() =>
     location.pathname === "/my-events"
       ? "my-events"
@@ -112,9 +121,13 @@ export default function App() {
     members: Member[];
   } | null>(null);
   const [availabilityRevision, setAvailabilityRevision] = useState(0);
-  const [showCreate, setShowCreate] = useState(false);
+  const [createMode, setCreateMode] = useState<"single" | "month" | null>(null);
+  const [showAssignmentDraft, setShowAssignmentDraft] = useState(false);
   const [calendarView, setCalendarView] = useState("calendar");
   const [onlyMyEvents, setOnlyMyEvents] = useState(false);
+  const compactLayout = Grid.useBreakpoint().md === false;
+  const eventColumnWidth = compactLayout ? 88 : 205;
+  const roleColumnWidth = 155;
   const visibleEvents =
     onlyMyEvents && profile
       ? eventsWithMyParticipation(events, members, profile.id)
@@ -122,6 +135,7 @@ export default function App() {
   const [notice, contextHolder] = message.useMessage();
   const ministry = profile?.ministries.find((item) => item.id === ministryId);
   const can = (permission: string) => hasPermission(ministry, permission);
+  const detailEvent = personalEvent?.event ?? selected;
   const detailMinistry = personalEvent
     ? profile?.ministries.find(
         (item) =>
@@ -147,11 +161,10 @@ export default function App() {
   };
   const calendarRequest = useRef(0);
   const demoCreatedEvents = useRef<CalendarEvent[]>([]);
-  const loadProfile = async (code?: string) => {
+  const loadProfile = async () => {
     setBusy(true);
     setFailure("");
     try {
-      if (code) await api("/auth/exchange", json("POST", { code }));
       const current = demo ? demoProfile : await api<Profile>("/portal/me");
       setProfile(current);
       if (
@@ -186,11 +199,28 @@ export default function App() {
     }
   };
   useEffect(() => {
-    const code = new URLSearchParams(location.hash.slice(1)).get("code");
-    if (code)
+    if (reset) {
       history.replaceState(null, "", location.pathname + location.search);
-    void loadProfile(code ?? undefined);
-  }, [demo]);
+      setBusy(false);
+      return;
+    }
+    void loadProfile();
+  }, [demo, reset]);
+  const resetPassword = async (password: string, login?: string) => {
+    if (!reset) return;
+    setBusy(true);
+    setFailure("");
+    try {
+      await api(
+        "/auth/reset-password",
+        json("POST", { code: reset.code, password, login }),
+      );
+      setReset(null);
+    } catch (error) {
+      setFailure(errorText(error));
+      setBusy(false);
+    }
+  };
   const passwordLogin = async (login: string, password: string) => {
     setBusy(true);
     setFailure("");
@@ -227,15 +257,17 @@ export default function App() {
       if (demo) {
         setEvents([
           ...demoEvents(month.format("YYYY-MM")),
-          ...demoCreatedEvents.current.filter((event) =>
-            dayjs(event.starts_at).isSame(month, "month"),
+          ...demoCreatedEvents.current.filter(
+            (event) =>
+              serviceDate(event.starts_at).format("YYYY-MM") ===
+              month.format("YYYY-MM"),
           ),
         ]);
         setMembers(demoMembers);
       } else {
         const query = new URLSearchParams({
-          start: month.startOf("month").format(),
-          end: month.add(1, "month").startOf("month").format(),
+          start: serviceWallTime(month.startOf("month")).format(),
+          end: serviceWallTime(month.add(1, "month").startOf("month")).format(),
         });
         const [calendar, people] = await Promise.all([
           api<CalendarEvent[]>(
@@ -246,12 +278,18 @@ export default function App() {
         if (requestId === calendarRequest.current) {
           setEvents(calendar);
           setMembers(people);
-          setSelected((current) =>
-            current
-              ? calendar.find((event) => event.event_id === current.event_id) ||
-                null
-              : null,
-          );
+          setSelected((current) => {
+            if (!current) return null;
+            const refreshed = calendar.find(
+              (event) => event.event_id === current.event_id,
+            );
+            return (
+              refreshed ??
+              (serviceDate(current.starts_at).isSame(month, "month")
+                ? null
+                : current)
+            );
+          });
         }
       }
     } catch (error) {
@@ -260,6 +298,25 @@ export default function App() {
     } finally {
       if (requestId === calendarRequest.current) setBusy(false);
     }
+  };
+  const refreshCalendarAndAvailability = () => {
+    void loadCalendar(true);
+    setAvailabilityRevision((value) => value + 1);
+  };
+  const refreshEvent = async (eventId: number, saved?: CalendarEvent) => {
+    try {
+      const event =
+        saved ?? (await api<CalendarEvent>(`/portal/events/${eventId}`));
+      setSelected((current) =>
+        current?.event_id === eventId ? event : current,
+      );
+      setPersonalEvent((current) =>
+        current?.event.event_id === eventId ? { ...current, event } : current,
+      );
+    } catch (error) {
+      notice.error(`Не удалось обновить карточку события. ${errorText(error)}`);
+    }
+    refreshCalendarAndAvailability();
   };
   useEffect(() => {
     setEvents([]);
@@ -301,21 +358,28 @@ export default function App() {
       ),
     ).entries(),
   );
-  const changeAssignment = async (slot: Slot, value: number | undefined) => {
+  const changeAssignment = async (
+    slot: Slot,
+    value: number | undefined,
+    eventId?: number,
+  ) => {
     if (demo) {
-      setEvents((current) =>
-        current.map((event) => ({
-          ...event,
-          role_slots: event.role_slots.map((item) =>
-            item.id === slot.id
-              ? {
-                  ...item,
-                  user_ministry_role_id: value ?? null,
-                  confirmation_status: "pending",
-                }
-              : item,
-          ),
-        })),
+      const assign = (event: CalendarEvent): CalendarEvent => ({
+        ...event,
+        role_slots: event.role_slots.map((item) =>
+          item.id === slot.id
+            ? {
+                ...item,
+                user_ministry_role_id: value ?? null,
+                confirmation_status: "pending",
+              }
+            : item,
+        ),
+      });
+      setEvents((current) => current.map(assign));
+      setSelected((current) => current && assign(current));
+      setPersonalEvent(
+        (current) => current && { ...current, event: assign(current.event) },
       );
       return;
     }
@@ -324,7 +388,8 @@ export default function App() {
         `/portal/role-slots/${slot.id}`,
         json("PUT", { user_ministry_role_id: value ?? null }),
       );
-      await loadCalendar();
+      if (eventId === undefined) refreshCalendarAndAvailability();
+      else await refreshEvent(eventId);
     } catch (error) {
       notice.error(errorText(error));
     }
@@ -362,16 +427,23 @@ export default function App() {
             : null,
       };
       demoCreatedEvents.current.push(event);
-      if (dayjs(payload.starts_at).isSame(month, "month"))
+      if (
+        serviceDate(payload.starts_at).format("YYYY-MM") ===
+        month.format("YYYY-MM")
+      )
         setEvents((current) => [...current, event]);
     } else {
       await api(
         `/portal/ministries/${ministryId}/events`,
         json("POST", payload),
       );
-      if (dayjs(payload.starts_at).isSame(month, "month")) await loadCalendar();
+      if (
+        serviceDate(payload.starts_at).format("YYYY-MM") ===
+        month.format("YYYY-MM")
+      )
+        await loadCalendar();
     }
-    setMonth(dayjs(payload.starts_at).startOf("month"));
+    setMonth(serviceDate(payload.starts_at).startOf("month"));
     notice.success("Событие добавлено");
   };
   const saveProfile = async (values: ProfileValues) => {
@@ -420,7 +492,12 @@ export default function App() {
       <Login
         busy={busy}
         failure={failure}
-        onLogin={(code) => void loadProfile(code)}
+        reset={reset}
+        onResetPassword={resetPassword}
+        onCancelReset={() => {
+          setFailure("");
+          setReset(null);
+        }}
         onPasswordLogin={passwordLogin}
         onRegister={register}
         onDemo={() => setDemo(true)}
@@ -453,6 +530,16 @@ export default function App() {
                   : ministry.name}
           </div>
           <Space>
+            {!demo && import.meta.env.VITE_OFFICE_URL && (
+              <Button
+                href={import.meta.env.VITE_OFFICE_URL}
+                icon={<BankOutlined />}
+                className="office-entry"
+                aria-label="Кабинет офиса"
+              >
+                {compactLayout ? "Офис" : "Кабинет офиса"}
+              </Button>
+            )}
             <ThemeSwitcher />
             <Button onClick={() => void logout()}>Выйти</Button>
             <span className="live-dot" />{" "}
@@ -463,7 +550,11 @@ export default function App() {
               title="Настройки аккаунта"
               onClick={() => navigate("profile")}
             >
-              <Avatar size="small" className="header-avatar">
+              <Avatar
+                size="small"
+                className="header-avatar"
+                src={profile.avatar_url ?? undefined}
+              >
                 {profile.name[0]}
               </Avatar>
             </button>
@@ -494,6 +585,11 @@ export default function App() {
             <ChurchDirectory
               demo={demo}
               onRefreshProfile={() => loadProfile()}
+              onTeamCreated={async (teamId) => {
+                await loadProfile();
+                setMinistryId(teamId);
+                navigate("members");
+              }}
             />
           ) : tab === "my-events" ? (
             <MyEvents
@@ -507,8 +603,11 @@ export default function App() {
               <ProfilePage
                 demo={demo}
                 profile={profile}
-                members={members}
                 onSave={saveProfile}
+                onImagesChanged={(current) => {
+                  setProfile(current);
+                  void loadCalendar(true);
+                }}
                 onBack={() => navigate("schedule")}
               />
               <Button onClick={() => navigate("churches")}>
@@ -594,9 +693,7 @@ export default function App() {
                       }
                     />
                   )}
-                  <div
-                    className={`content-grid ${can("use_assistant") && tab === "schedule" ? "with-assistant" : ""}`}
-                  >
+                  <div className="content-grid">
                     <section className="panel schedule-panel">
                       <div className="panel-toolbar">
                         <div>
@@ -610,15 +707,43 @@ export default function App() {
                             {accessNames[ministry.access_level]}
                           </span>
                         </div>
-                        {can("manage_events") && (
-                          <Button
-                            type="primary"
-                            icon={<PlusOutlined />}
-                            onClick={() => setShowCreate(true)}
-                          >
-                            Событие
-                          </Button>
-                        )}
+                        {tab === "schedule" &&
+                          (can("manage_events") ||
+                            can("manage_assignments")) && (
+                            <Space wrap size={8} className="schedule-actions">
+                              {can("manage_events") && (
+                                <Button
+                                  type="primary"
+                                  icon={<PlusOutlined />}
+                                  onClick={() => setCreateMode("single")}
+                                >
+                                  Событие
+                                </Button>
+                              )}
+                              {!demo && can("manage_events") && (
+                                <Button
+                                  disabled={
+                                    month.format("YYYY-MM") <
+                                    serviceNow().format("YYYY-MM")
+                                  }
+                                  onClick={() => setCreateMode("month")}
+                                >
+                                  Заполнить месяц
+                                </Button>
+                              )}
+                              {!demo && can("manage_assignments") && (
+                                <Button
+                                  disabled={
+                                    month.format("YYYY-MM") <
+                                    serviceNow().format("YYYY-MM")
+                                  }
+                                  onClick={() => setShowAssignmentDraft(true)}
+                                >
+                                  Подобрать состав
+                                </Button>
+                              )}
+                            </Space>
+                          )}
                       </div>
                       <div className="calendar-toolbar">
                         <Tabs
@@ -642,7 +767,8 @@ export default function App() {
                             value={month}
                             format="MMMM YYYY"
                             onChange={(value) =>
-                              value && setMonth(value.startOf("month"))
+                              value &&
+                              setMonth(serviceWallTime(value.startOf("month")))
                             }
                           />
                           <Button
@@ -711,7 +837,12 @@ export default function App() {
                               loading={busy}
                               dataSource={visibleEvents}
                               pagination={false}
-                              scroll={{ x: 620 }}
+                              scroll={{
+                                x: compactLayout
+                                  ? eventColumnWidth +
+                                    roles.length * roleColumnWidth
+                                  : 620,
+                              }}
                               locale={{
                                 emptyText: (
                                   <Empty description="В этом месяце пока нет событий" />
@@ -721,43 +852,62 @@ export default function App() {
                                 {
                                   title: "Событие",
                                   key: "date",
-                                  width: 205,
+                                  width: eventColumnWidth,
+                                  className: compactLayout
+                                    ? "compact-event-column"
+                                    : undefined,
                                   fixed: "left",
                                   render: (
                                     value: unknown,
                                     event: CalendarEvent,
-                                  ) => (
-                                    <button
-                                      className="event-cell"
-                                      onClick={() => setSelected(event)}
-                                    >
-                                      <span className="event-date">
-                                        <b>
-                                          {dayjs(event.starts_at).format("DD")}
-                                        </b>
-                                        <small>
-                                          {dayjs(event.starts_at).format("dd")}
-                                        </small>
-                                      </span>
-                                      <span>
-                                        <strong>{event.event_name}</strong>
-                                        <small>
-                                          {dayjs(event.starts_at).format(
-                                            "HH:mm",
-                                          )}{" "}
-                                          · Основное служение
-                                        </small>
-                                        {can("manage_assignments") && (
-                                          <small>Состав и назначения →</small>
+                                  ) => {
+                                    const date = serviceDate(event.starts_at);
+                                    const time = date.format("HH:mm");
+                                    return (
+                                      <button
+                                        type="button"
+                                        className={
+                                          compactLayout
+                                            ? "event-cell event-cell-compact"
+                                            : "event-cell"
+                                        }
+                                        aria-label={`Открыть «${event.event_name}», ${date.format("D MMMM, HH:mm")}`}
+                                        onClick={() => setSelected(event)}
+                                      >
+                                        {compactLayout ? (
+                                          <time
+                                            className="compact-event-date"
+                                            dateTime={event.starts_at}
+                                          >
+                                            <b>{date.format("D")}</b>
+                                            <span>{date.format("dd")}</span>
+                                            <span>{time}</span>
+                                          </time>
+                                        ) : (
+                                          <>
+                                            <span className="event-date">
+                                              <b>{date.format("DD")}</b>
+                                              <small>{date.format("dd")}</small>
+                                            </span>
+                                            <span>
+                                              <strong>
+                                                {event.event_name}
+                                              </strong>
+                                              <small>{time}</small>
+                                            </span>
+                                          </>
                                         )}
-                                      </span>
-                                    </button>
-                                  ),
+                                      </button>
+                                    );
+                                  },
                                 },
-                                ...roles.map(([roleId, roleName]) => ({
+                                ...roles.map(([roleId, roleName], index) => ({
                                   title: roleName,
                                   key: String(roleId),
-                                  width: 155,
+                                  width:
+                                    compactLayout && index === roles.length - 1
+                                      ? undefined
+                                      : roleColumnWidth,
                                   render: (
                                     value: unknown,
                                     event: CalendarEvent,
@@ -879,7 +1029,10 @@ export default function App() {
                                 key: "name",
                                 render: (value: unknown, person: Member) => (
                                   <Space>
-                                    <Avatar className="member-avatar">
+                                    <Avatar
+                                      className="member-avatar"
+                                      src={person.avatar_url ?? undefined}
+                                    >
                                       {person.name[0]}
                                     </Avatar>
                                     <strong>
@@ -950,21 +1103,35 @@ export default function App() {
                                 key: "access",
                                 render: (value: unknown, person: Member) =>
                                   can("manage_members") ? (
-                                    <Select
-                                      value={person.access_level}
-                                      style={{ width: 155 }}
-                                      options={[
-                                        "member",
-                                        "coordinator",
-                                        "admin",
-                                      ].map((value) => ({
-                                        value,
-                                        label: accessNames[value],
-                                      }))}
-                                      onChange={(value) =>
-                                        void changeAccess(person, value)
-                                      }
-                                    />
+                                    <Space direction="vertical" align="start">
+                                      <Select
+                                        value={person.access_level}
+                                        style={{ width: 155 }}
+                                        options={[
+                                          "member",
+                                          "coordinator",
+                                          "admin",
+                                        ].map((value) => ({
+                                          value,
+                                          label: accessNames[value],
+                                        }))}
+                                        onChange={(value) =>
+                                          void changeAccess(person, value)
+                                        }
+                                      />
+                                      {!demo &&
+                                        ministryId &&
+                                        person.id !== profile.id &&
+                                        (ministry.access_level ===
+                                          "developer" ||
+                                          person.access_level === "member") && (
+                                          <MemberPasswordReset
+                                            key={ministryId}
+                                            member={person}
+                                            ministryId={ministryId}
+                                          />
+                                        )}
+                                    </Space>
                                   ) : (
                                     <Tag>
                                       {accessNames[person.access_level]}
@@ -987,16 +1154,6 @@ export default function App() {
                         </small>
                       </div>
                     </section>
-                    {can("use_assistant") && tab === "schedule" && (
-                      <Assistant
-                        key={`${ministryId}-${month.format("YYYY-MM")}`}
-                        ministryId={ministry.id}
-                        month={month.format("YYYY-MM")}
-                        demo={demo}
-                        members={members}
-                        onApplied={() => void loadCalendar()}
-                      />
-                    )}
                   </div>
                   <footer className="page-footer">
                     Слово жизни <span>Пространство служения</span>
@@ -1009,33 +1166,56 @@ export default function App() {
       </div>
       {ministryId && (
         <EventCreate
-          open={showCreate}
+          key={ministryId}
+          open={!!createMode}
+          initialMode={createMode ?? "single"}
+          month={month}
           ministryId={ministryId}
           demo={demo}
           canManageTemplates={can("manage_members")}
           members={members}
-          onClose={() => setShowCreate(false)}
+          onClose={() => setCreateMode(null)}
           onCreate={createEvent}
+          onMonthCreated={({ created, skipped }) => {
+            notice.success(
+              skipped
+                ? `Создано: ${created}. Уже в календаре: ${skipped}.`
+                : `Создано событий: ${created}.`,
+            );
+            void loadCalendar();
+          }}
+        />
+      )}
+      {ministryId && showAssignmentDraft && can("manage_assignments") && (
+        <AssignmentDraft
+          ministryId={ministryId}
+          month={month}
+          onClose={() => setShowAssignmentDraft(false)}
+          onApplied={(assigned) => {
+            notice.success(`Сохранено назначений: ${assigned}.`);
+            void loadCalendar();
+            setAvailabilityRevision((value) => value + 1);
+          }}
         />
       )}
       <EventDetails
-        event={personalEvent?.event ?? selected}
+        event={detailEvent}
         members={personalEvent?.members ?? members}
         profile={profile}
         canManage={hasPermission(detailMinistry, "manage_events")}
         canAssign={hasPermission(detailMinistry, "manage_assignments")}
         ministryId={detailMinistry?.id}
-        onAssign={changeAssignment}
+        onAssign={(slot, value) =>
+          changeAssignment(slot, value, detailEvent?.event_id)
+        }
         canParticipate={hasPermission(detailMinistry, "self_signup")}
         demo={demo}
         onClose={() => {
           setSelected(null);
           setPersonalEvent(null);
         }}
-        onSaved={() => {
-          void loadCalendar();
-          setAvailabilityRevision((value) => value + 1);
-        }}
+        onRefresh={refreshEvent}
+        onDeleted={refreshCalendarAndAvailability}
       />
     </div>
   );

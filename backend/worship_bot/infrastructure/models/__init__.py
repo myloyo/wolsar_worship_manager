@@ -23,6 +23,7 @@ from worship_bot.infrastructure.models.people import (
     ChurchRecord,
     ConsentAcceptanceRecord,
     ExternalAccountRecord,
+    ProfileImageRecord,
     RegistrationDraftRecord,
     UserRecord,
     UserWorshipAssignmentRecord,
@@ -40,6 +41,8 @@ __all__ = [
     "Base",
     "AccountLinkRecord",
     "MembershipRequestRecord",
+    "PasswordResetRecord",
+    "ProfileImageRecord",
     "WebCredentialRecord",
     "EventTemplateRecord",
     "PushDeliveryRecord",
@@ -73,7 +76,7 @@ __all__ = [
     "utc_now",
 ]
 
-from worship_bot.infrastructure.models.credentials import WebCredentialRecord
+from worship_bot.infrastructure.models.credentials import PasswordResetRecord, WebCredentialRecord
 from worship_bot.infrastructure.models.event_templates import EventTemplateRecord
 from worship_bot.infrastructure.models.membership_requests import (
     AccountLinkRecord,

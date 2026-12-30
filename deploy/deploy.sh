@@ -15,7 +15,7 @@ backup="backups/database-$(date +%Y%m%d-%H%M%S).dump"
 "${compose[@]}" exec -T db sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$backup"
 test -s "$backup"
 
-"${compose[@]}" stop bot push-worker
+"${compose[@]}" stop push-worker
 "${compose[@]}" up -d --wait --wait-timeout 300 api
-"${compose[@]}" up -d --wait --wait-timeout 300 frontend push-worker bot gateway
+"${compose[@]}" up -d --wait --wait-timeout 300 frontend push-worker gateway
 "${compose[@]}" ps

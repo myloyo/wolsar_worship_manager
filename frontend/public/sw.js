@@ -10,7 +10,10 @@ self.addEventListener("notificationclick", event => {
   event.notification.close();
   event.waitUntil(clients.matchAll({type:"window", includeUncontrolled:true}).then(async windows => {
     const url = new URL("/schedule", self.location.origin).href;
-    const existing = windows.find(client => client.url.startsWith(self.location.origin + "/"));
+    const existing = windows.find(client => {
+      const page = new URL(client.url);
+      return page.origin === self.location.origin && !page.pathname.startsWith("/office/");
+    });
     if (existing) { await existing.navigate(url); return existing.focus(); }
     return clients.openWindow(url);
   }));

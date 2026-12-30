@@ -1,8 +1,10 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, HTTPException
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from worship_bot.api.membership_schemas import (
-    BotJoinRequest,
+    ChurchTeamCreate,
+    ChurchTeamCreated,
     DirectoryChurch,
     DirectoryRole,
     DirectoryTeam,
@@ -11,9 +13,10 @@ from worship_bot.api.membership_schemas import (
     MembershipRequestRead,
 )
 from worship_bot.api.routers.portal import CurrentUser, Session, require_portal_permission
-from worship_bot.api.schemas import BotIdentity
-from worship_bot.api.security import require_bot_service
+from worship_bot.application.exceptions import AccessDeniedError
+from worship_bot.application.services import MinistryService
 from worship_bot.infrastructure.models import (
+    ChurchMembershipRecord,
     ChurchMinistryRecord,
     ChurchRecord,
     MembershipRequestRecord,
@@ -22,10 +25,11 @@ from worship_bot.infrastructure.models import (
     MinistryTypeRecord,
     UserRecord,
 )
+from worship_bot.infrastructure.repositories.churches import SqlChurchRepository
 from worship_bot.infrastructure.repositories.membership_requests import (
     SqlMembershipRequestRepository,
 )
-from worship_bot.infrastructure.repositories.portal import SqlPortalRepository
+from worship_bot.infrastructure.repositories.ministries import SqlMinistryRepository
 
 router = APIRouter(prefix="/portal", tags=["membership applications"])
 
@@ -66,9 +70,26 @@ async def directory(user_id: CurrentUser, session: Session) -> list[DirectoryChu
     developer = await session.scalar(
         select(UserRecord.id).where(UserRecord.system_role == "developer").limit(1)
     )
+    managed_church_ids = set(
+        await session.scalars(
+            select(ChurchMembershipRecord.church_id).where(
+                ChurchMembershipRecord.user_id == user_id,
+                ChurchMembershipRecord.access_level.in_(("admin", "developer")),
+            )
+        )
+    )
+    is_developer = (
+        await session.scalar(
+            select(UserRecord.id).where(
+                UserRecord.id == user_id, UserRecord.system_role == "developer"
+            )
+        )
+        is not None
+    )
 
     result = []
     for church in churches:
+        can_create_team = is_developer or church.id in managed_church_ids
         teams = []
         for team, name in rows:
             if team.church_id != church.id or (team.id not in available and developer is None):
@@ -96,9 +117,30 @@ async def directory(user_id: CurrentUser, session: Session) -> list[DirectoryChu
                     ],
                 )
             )
-        if teams:
-            result.append(DirectoryChurch(id=church.id, name=church.name, teams=teams))
+        if teams or can_create_team:
+            result.append(
+                DirectoryChurch(
+                    id=church.id, name=church.name, teams=teams, can_create_team=can_create_team
+                )
+            )
     return result
+
+
+@router.post("/churches/{church_id}/teams", status_code=201)
+async def create_team(
+    church_id: int, payload: ChurchTeamCreate, user_id: CurrentUser, session: Session
+) -> ChurchTeamCreated:
+    service = MinistryService(SqlMinistryRepository(session), SqlChurchRepository(session))
+    try:
+        team = await service.create_church_team(user_id, church_id, payload.name)
+    except AccessDeniedError as error:
+        raise HTTPException(403, str(error)) from error
+    except LookupError as error:
+        raise HTTPException(404, "Церковь не найдена") from error
+    except (ValueError, IntegrityError) as error:
+        await session.rollback()
+        raise HTTPException(409, "В этой церкви уже есть команда с таким названием") from error
+    return ChurchTeamCreated(id=team.id)
 
 
 @router.post("/ministries/{ministry_id}/applications", status_code=204)
@@ -156,32 +198,3 @@ async def decide(
         raise HTTPException(404, str(error)) from error
     except ValueError as error:
         raise HTTPException(409, str(error)) from error
-
-
-internal_router = APIRouter(
-    prefix="/internal/bot", dependencies=[Depends(require_bot_service)], tags=["bot applications"]
-)
-
-
-async def linked_user(payload: BotIdentity, session: Session) -> int:
-    user_id = await SqlPortalRepository(session).external_user(
-        payload.provider.value, payload.external_user_id
-    )
-    if user_id is None:
-        raise HTTPException(404, "Сначала привяжите Telegram в личной карточке на сайте")
-    return user_id
-
-
-@internal_router.post("/directory", response_model=list[DirectoryChurch])
-async def bot_directory(payload: BotIdentity, session: Session) -> list[DirectoryChurch]:
-    return await directory(await linked_user(payload, session), session)
-
-
-@internal_router.post("/applications", status_code=204)
-async def bot_apply(payload: BotJoinRequest, session: Session) -> None:
-    await apply(
-        payload.church_ministry_id,
-        JoinRequest(role_ids=payload.role_ids, message=payload.message),
-        await linked_user(payload, session),
-        session,
-    )

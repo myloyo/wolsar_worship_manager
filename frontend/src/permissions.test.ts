@@ -3,7 +3,7 @@ import { hasPermission } from "./permissions";
 import type { Ministry } from "./types";
 
 describe("ministry permissions", () => {
-  it("hides manager and assistant actions for a member", () => {
+  it("hides manager actions for a member", () => {
     // Arrange
     const ministry: Ministry = {
       id: 1,
@@ -14,7 +14,7 @@ describe("ministry permissions", () => {
     };
     // Act
     const canManage = hasPermission(ministry, "manage_events");
-    const canPlan = hasPermission(ministry, "use_assistant");
+    const canPlan = hasPermission(ministry, "manage_assignments");
     // Assert
     expect(canManage).toBe(false);
     expect(canPlan).toBe(false);
@@ -29,7 +29,7 @@ describe("ministry permissions", () => {
       permissions: [],
     };
     // Act
-    const allowed = hasPermission(ministry, "use_assistant");
+    const allowed = hasPermission(ministry, "manage_assignments");
     // Assert
     expect(allowed).toBe(false);
   });

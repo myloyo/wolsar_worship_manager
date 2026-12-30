@@ -9,7 +9,13 @@ import {
   syncNotifications,
 } from "../notifications";
 
-export default function NotificationSettings({ demo }: { demo: boolean }) {
+export default function NotificationSettings({
+  demo,
+  inDialog = false,
+}: {
+  demo: boolean;
+  inDialog?: boolean;
+}) {
   const [enabled, setEnabled] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -51,15 +57,17 @@ export default function NotificationSettings({ demo }: { demo: boolean }) {
     }
   };
   return (
-    <section className="panel profile-form-panel">
-      <div className="section-heading">
-        <h2>
-          <BellOutlined /> Уведомления о служении
-        </h2>
-        <p>
-          Назначения, изменения и напоминания о репетициях — на этом устройстве.
-        </p>
-      </div>
+    <section className={inDialog ? undefined : "panel profile-form-panel"}>
+      {!inDialog && (
+        <div className="section-heading">
+          <h2>
+            <BellOutlined /> Уведомления о служении
+          </h2>
+        </div>
+      )}
+      <p className="subtle">
+        Назначения, напоминания и дни рождения в команде.
+      </p>
       <Space direction="vertical" size={16} style={{ width: "100%" }}>
         <Tag color={enabled ? "success" : "warning"}>
           {enabled ? "Подключены на этом устройстве" : "Нужно включить"}

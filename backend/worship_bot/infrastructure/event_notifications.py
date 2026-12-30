@@ -54,7 +54,7 @@ async def event_recipients(session: AsyncSession, event_id: int) -> set[int]:
 
 
 async def event_notification_enabled(session: AsyncSession, job: NotificationJobRecord) -> bool:
-    if job.notification_type == "replacement":
+    if job.event_id is None or job.notification_type == "replacement":
         return True
     preference = await session.get(EventNotificationPreferenceRecord, (job.event_id, job.user_id))
     return preference is None or preference.enabled

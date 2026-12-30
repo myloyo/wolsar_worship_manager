@@ -1,13 +1,12 @@
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from worship_bot.domain.calendar_dates import SERVICE_TIMEZONE
 from worship_bot.domain.enums import (
     ConfirmationStatus,
-    IdentityProvider,
     InvitationStatus,
-    RegistrationStep,
     WorshipRole,
 )
 
@@ -130,6 +129,7 @@ class EventCalendarItemRead(BaseModel):
     songs_text: str = ""
     clothing_text: str = ""
     content_revision: int = 0
+    revision: AwareDatetime | None = None
     starts_at: datetime
     church_id: int
     church_ministry_id: int
@@ -140,36 +140,6 @@ class EventCalendarItemRead(BaseModel):
     event_reminder_at: datetime | None = None
     rehearsal_reminder_at: datetime | None = None
     role_slots: list[EventRoleSlotRead]
-
-
-class RegistrationStart(BaseModel):
-    provider: IdentityProvider
-    external_user_id: str = Field(min_length=1, max_length=128)
-    external_username: str | None = Field(default=None, max_length=150)
-
-
-class RegistrationStepSubmit(BaseModel):
-    provider: IdentityProvider
-    external_user_id: str = Field(min_length=1, max_length=128)
-    step: RegistrationStep
-    answers: dict[str, object]
-
-
-class RegistrationReviewRequest(BaseModel):
-    provider: IdentityProvider
-    external_user_id: str = Field(min_length=1, max_length=128)
-
-
-class RegistrationDraftRead(BaseModel):
-    id: int
-    current_step: RegistrationStep
-    registration_data: dict[str, object]
-
-
-class RegistrationCompleteRead(BaseModel):
-    user_id: int
-    access_token: str
-    token_type: str = "bearer"
 
 
 class MinistryTypeRead(BaseModel):
@@ -251,21 +221,6 @@ class SongVersionRead(BaseModel):
     song_ids: list[int]
 
 
-class LoginExchange(BaseModel):
-    code: str = Field(min_length=20, max_length=100)
-
-
-class BotIdentity(BaseModel):
-    provider: IdentityProvider
-    external_user_id: str = Field(min_length=1, max_length=128)
-
-
-class LoginLinkRead(BaseModel):
-    code: str
-    url: str
-    expires_at: datetime
-
-
 class ProfileUpdate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     surname: str = Field(min_length=1, max_length=100)
@@ -273,55 +228,20 @@ class ProfileUpdate(BaseModel):
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
+    @field_validator("birthday_date")
+    @classmethod
+    def validate_birthday(cls, value: date | None) -> date | None:
+        if value is not None and value > datetime.now(SERVICE_TIMEZONE).date():
+            raise ValueError("Дата рождения не может быть в будущем")
+        return value
+
 
 class AccessUpdate(BaseModel):
     access_level: str
 
 
-class NotificationResult(BaseModel):
-    claim_token: str
-    delivered: bool
-
-
-class NotificationRead(BaseModel):
-    assignment_slot_id: int | None = None
-    assignment_revision: str | None = None
-    invitation_id: int | None = None
-    id: int
-    claim_token: str
-    external_user_id: str
-    text: str
-
-
-class AssistantCreate(BaseModel):
-    ministry_id: int = Field(gt=0)
-    month: str = Field(pattern=r"^20[0-9]{2}-(0[1-9]|1[0-2])$")
-
-
-class AssistantChat(BaseModel):
-    message: str = Field(min_length=1, max_length=6000)
-
-
-class ApplyProposal(BaseModel):
-    revision: int = Field(ge=1)
-
-
-class AssistantRead(BaseModel):
-    id: str
-    month: str
-    messages: list[dict[str, object]]
-    proposal: dict[str, object] | None
-    revision: int
-    attachment_count: int
-
-
 class PortalAssignment(BaseModel):
     user_ministry_role_id: int | None = Field(default=None, gt=0)
-
-
-class BotInvitationReply(BotIdentity):
-    invitation_id: int = Field(gt=0)
-    accept: bool
 
 
 class PortalEventParticipant(PortalAssignment):

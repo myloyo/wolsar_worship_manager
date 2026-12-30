@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hmac
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
@@ -18,50 +17,34 @@ from worship_bot.infrastructure.models import UserRecord
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
-def create_access_token(user_id: int, settings: Settings) -> str:
+def create_access_token(user_id: int, settings: Settings, auth_version: int = 0) -> str:
     secret = settings.jwt_secret
     if secret is None:
         raise RuntimeError("JWT_SECRET must be configured")
     expires_at = datetime.now(UTC) + timedelta(minutes=settings.jwt_lifetime_minutes)
     return jwt.encode(
-        {"sub": str(user_id), "iat": datetime.now(UTC), "exp": expires_at},
+        {
+            "sub": str(user_id),
+            "iat": datetime.now(UTC),
+            "exp": expires_at,
+            "auth_version": auth_version,
+        },
         secret.get_secret_value(),
         algorithm="HS256",
     )
 
 
-def set_session_cookie(response: Response, user_id: int, settings: Settings) -> None:
+def set_session_cookie(
+    response: Response, user_id: int, settings: Settings, auth_version: int = 0
+) -> None:
     response.set_cookie(
         "access_token",
-        create_access_token(user_id, settings),
+        create_access_token(user_id, settings, auth_version),
         httponly=True,
         secure=settings.cookie_secure,
         samesite="strict",
         max_age=settings.jwt_lifetime_minutes * 60,
     )
-
-
-async def require_bot_service(
-    credentials: Annotated[
-        HTTPAuthorizationCredentials | None,
-        Depends(bearer_scheme),
-    ],
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> None:
-    configured_token = settings.bot_service_token
-    if configured_token is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Bot service authentication is not configured",
-        )
-    if credentials is None or not hmac.compare_digest(
-        credentials.credentials, configured_token.get_secret_value()
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid bot service credentials",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
 
 
 async def get_current_user_id(
@@ -101,7 +84,7 @@ async def get_current_user_id(
             headers={"WWW-Authenticate": "Bearer"},
         ) from error
 
-    exists = await session.scalar(select(UserRecord.id).where(UserRecord.id == user_id))
-    if exists is None:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+    version = await session.scalar(select(UserRecord.auth_version).where(UserRecord.id == user_id))
+    if version is None or claims.get("auth_version", 0) != version:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session expired")
     return user_id

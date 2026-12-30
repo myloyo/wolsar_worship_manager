@@ -1,15 +1,13 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, HTTPException
 from sqlalchemy import select
 
 from worship_bot.api.assignment_schemas import (
     AssignmentResponse,
-    BotAssignmentResponse,
     MyAssignment,
 )
 from worship_bot.api.routers.portal import CurrentUser, Session
-from worship_bot.api.security import require_bot_service
 from worship_bot.domain.notifications import assignment_revision
 from worship_bot.infrastructure.models import (
     ChurchMinistryRecord,
@@ -22,14 +20,8 @@ from worship_bot.infrastructure.models import (
     UserMinistryRoleRecord,
 )
 from worship_bot.infrastructure.repositories.assignments import respond_to_assignment
-from worship_bot.infrastructure.repositories.portal import SqlPortalRepository
 
 router = APIRouter(prefix="/portal/me/assignments", tags=["my events"])
-internal_router = APIRouter(
-    prefix="/internal/bot/assignments",
-    tags=["bot assignments"],
-    dependencies=[Depends(require_bot_service)],
-)
 
 
 @router.get("", response_model=list[MyAssignment])
@@ -90,18 +82,3 @@ async def respond(
         raise HTTPException(404, str(error)) from error
     except ValueError as error:
         raise HTTPException(409, str(error)) from error
-
-
-@internal_router.post("/respond", status_code=204)
-async def bot_respond(payload: BotAssignmentResponse, session: Session) -> None:
-    user_id = await SqlPortalRepository(session).external_user(
-        payload.provider.value, payload.external_user_id
-    )
-    if user_id is None:
-        raise HTTPException(404, "Привяжите Telegram в личной карточке на сайте")
-    await respond(
-        payload.slot_id,
-        AssignmentResponse(accept=payload.accept, revision=payload.revision),
-        user_id,
-        session,
-    )

@@ -1,11 +1,13 @@
 import logging
 from datetime import UTC, datetime
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from worship_bot.domain.notifications import assignment_revision, format_service_datetime
 from worship_bot.infrastructure.models import (
+    EventNotificationPreferenceRecord,
     EventRecord,
     EventRoleSlotRecord,
     EventSeriesRecord,
@@ -18,6 +20,47 @@ from worship_bot.infrastructure.models import (
 from worship_bot.infrastructure.notification_queue import queue_event_reminders
 
 logger = logging.getLogger(__name__)
+
+
+async def stage_slot_assignment(
+    session: AsyncSession, slot: EventRoleSlotRecord, event: EventRecord, new_role_id: int | None
+) -> None:
+    previous_role_id = slot.user_ministry_role_id
+    if previous_role_id == new_role_id:
+        return
+    slot.user_ministry_role_id = new_role_id
+    slot.confirmation_status = "pending"
+    for role_id, action in ((previous_role_id, "removed"), (new_role_id, "assignment")):
+        if role_id is None:
+            continue
+        recipient = await session.scalar(
+            select(MinistryMembershipRecord.user_id)
+            .join(
+                UserMinistryRoleRecord,
+                UserMinistryRoleRecord.ministry_membership_id == MinistryMembershipRecord.id,
+            )
+            .where(UserMinistryRoleRecord.id == role_id)
+        )
+        if recipient is None:
+            continue
+        preference = await session.get(EventNotificationPreferenceRecord, (event.id, recipient))
+        if preference is not None and not preference.enabled:
+            continue
+        session.add(
+            NotificationJobRecord(
+                event_id=event.id,
+                user_id=recipient,
+                notification_type=action,
+                scheduled_at=datetime.now(UTC),
+                payload={
+                    "slot_id": slot.id,
+                    "user_ministry_role_id": role_id,
+                    "event_name": event.event_name,
+                    "starts_at": event.event_date.isoformat(),
+                },
+                deduplication_key=str(uuid4()),
+            )
+        )
 
 
 async def respond_to_assignment(

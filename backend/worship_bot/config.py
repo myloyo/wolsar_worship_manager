@@ -19,10 +19,6 @@ class Settings(BaseSettings):
     vapid_private_key: SecretStr | None = None
     vapid_public_key: str = ""
     vapid_subject: str = "mailto:admin@example.com"
-    openai_api_key: SecretStr | None = None
-    openai_model: str = "gpt-6.1-sol"
-    telegram_bot_token: SecretStr | None = None
-    vk_bot_token: SecretStr | None = None
 
     @model_validator(mode="after")
     def configure_database(self) -> "Settings":
@@ -37,13 +33,9 @@ class Settings(BaseSettings):
             ).render_as_string(hide_password=False)
         return self
 
-    bot_service_token: SecretStr | None = None
     jwt_secret: SecretStr | None = None
     jwt_lifetime_minutes: int = Field(default=10080, gt=0)
     registration_consent_version: str = "2026-10"
-    registration_draft_lifetime_minutes: int = 1440
-    initial_developer_provider: str | None = None
-    initial_developer_external_user_id: str | None = None
 
     model_config = SettingsConfigDict(
         env_file=Path(__file__).resolve().parents[2] / ".env", extra="ignore"

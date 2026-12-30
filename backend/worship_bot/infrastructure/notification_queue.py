@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from worship_bot.domain.calendar_dates import as_utc
 from worship_bot.infrastructure.event_notifications import event_recipients
 from worship_bot.infrastructure.models import (
     EventRecord,
@@ -29,7 +30,9 @@ async def queue_content_update(session: AsyncSession, event: EventRecord) -> Non
         )
 
 
-async def queue_event_reminders(session: AsyncSession, event_id: int) -> None:
+async def queue_event_reminders(
+    session: AsyncSession, event_id: int, *, after: datetime | None = None
+) -> None:
     event = await session.get(EventRecord, event_id)
     if event is None:
         return
@@ -70,7 +73,11 @@ async def queue_event_reminders(session: AsyncSession, event_id: int) -> None:
     )
     for user_id in assigned_users:
         for notification_type, scheduled_at, starts_at in reminder_types:
-            if scheduled_at is None or starts_at is None:
+            if (
+                scheduled_at is None
+                or starts_at is None
+                or (after is not None and as_utc(scheduled_at) <= after)
+            ):
                 await session.execute(
                     update(NotificationJobRecord)
                     .where(

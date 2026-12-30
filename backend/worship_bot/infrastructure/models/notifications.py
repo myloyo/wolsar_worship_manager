@@ -1,6 +1,16 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from worship_bot.infrastructure.models.base import Base, utc_now
@@ -20,10 +30,16 @@ class EventNotificationPreferenceRecord(Base):
 
 class NotificationJobRecord(Base):
     __tablename__ = "notification_jobs"
-    __table_args__ = (UniqueConstraint("deduplication_key"),)
+    __table_args__ = (
+        UniqueConstraint("deduplication_key"),
+        CheckConstraint(
+            "event_id IS NOT NULL OR notification_type = 'birthday'",
+            name="notification_jobs_require_event",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    event_id: Mapped[int] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"))
+    event_id: Mapped[int | None] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"))
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     notification_type: Mapped[str] = mapped_column(String(32))
     scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

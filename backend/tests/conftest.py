@@ -5,10 +5,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
-from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from worship_bot.api.dependencies import get_event_calendar_service, get_services
-from worship_bot.api.security import require_bot_service
 from worship_bot.application.commands import (
     AssignEventRoleSlot,
     EventRoleSlotRequest,
@@ -18,13 +15,10 @@ from worship_bot.application.commands import (
     NewEventRoleSlot,
     NewEventSeries,
     NewParticipant,
-    StartRegistration,
 )
 from worship_bot.application.repositories import (
     ChurchRepository,
     EventCalendarRepository,
-    IdentityRepository,
-    MinistryRepository,
     ParticipantRepository,
     ScheduleRepository,
 )
@@ -32,7 +26,6 @@ from worship_bot.application.services import (
     ChurchService,
     EventCalendarService,
     ParticipantService,
-    RegistrationService,
     ScheduleService,
 )
 from worship_bot.domain.entities import (
@@ -44,15 +37,11 @@ from worship_bot.domain.entities import (
     EventRoleSlot,
     EventType,
     Participant,
-    RegistrationDraft,
 )
 from worship_bot.domain.enums import (
     ConfirmationStatus,
-    IdentityProvider,
-    RegistrationStep,
     WorshipRole,
 )
-from worship_bot.main import app
 
 
 @pytest.fixture
@@ -324,37 +313,6 @@ async def postgres_session() -> AsyncIterator[AsyncSession]:
         await engine.dispose()
 
 
-@pytest_asyncio.fixture
-async def api_client(
-    church_service: ChurchService,
-    participant_service: ParticipantService,
-    schedule_service: ScheduleService,
-    calendar_service: EventCalendarService,
-) -> AsyncIterator[AsyncClient]:
-    app.dependency_overrides[require_bot_service] = lambda: None
-    previous_service_override = app.dependency_overrides.get(get_services)
-    previous_calendar_override = app.dependency_overrides.get(get_event_calendar_service)
-    app.dependency_overrides[get_services] = lambda: (
-        church_service,
-        participant_service,
-        schedule_service,
-    )
-    app.dependency_overrides[get_event_calendar_service] = lambda: calendar_service
-    try:
-        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            yield client
-    finally:
-        app.dependency_overrides.pop(require_bot_service, None)
-        if previous_service_override is None:
-            app.dependency_overrides.pop(get_services, None)
-        else:
-            app.dependency_overrides[get_services] = previous_service_override
-        if previous_calendar_override is None:
-            app.dependency_overrides.pop(get_event_calendar_service, None)
-        else:
-            app.dependency_overrides[get_event_calendar_service] = previous_calendar_override
-
-
 @pytest.fixture
 def participant_service(
     participant_repository: AsyncMock, church_repository: AsyncMock
@@ -418,48 +376,4 @@ def sample_event_series() -> NewEventSeries:
         additional_info="Репетиция за час до начала",
         song_ids=(501,),
         role_slots=(EventRoleSlotRequest(1, 1, 10),),
-    )
-
-
-@pytest.fixture
-def registration_repositories() -> tuple[AsyncMock, AsyncMock, AsyncMock]:
-    return (
-        AsyncMock(spec=IdentityRepository),
-        AsyncMock(spec=MinistryRepository),
-        AsyncMock(spec=ChurchRepository),
-    )
-
-
-@pytest.fixture
-def registration_service(
-    registration_repositories: tuple[AsyncMock, AsyncMock, AsyncMock],
-) -> RegistrationService:
-    identity_repository, ministry_repository, church_repository = registration_repositories
-    return RegistrationService(
-        identity_repository,
-        ministry_repository,
-        church_repository,
-        consent_version="test-policy-1",
-    )
-
-
-@pytest.fixture
-def registration_identity() -> StartRegistration:
-    return StartRegistration(
-        provider=IdentityProvider.TELEGRAM,
-        external_user_id="telegram-12345",
-        external_username="anna_test",
-    )
-
-
-@pytest.fixture
-def registration_draft() -> RegistrationDraft:
-    return RegistrationDraft(
-        id=12,
-        provider=IdentityProvider.TELEGRAM,
-        external_user_id="telegram-12345",
-        external_username="anna_test",
-        current_step=RegistrationStep.CHURCH,
-        status="pending",
-        registration_data={},
     )

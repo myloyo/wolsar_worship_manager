@@ -1,23 +1,23 @@
-import DateTimeInput from "./DateTimeInput";
 import AssignmentStatus from "./AssignmentStatus";
+import EventEdit, { type EventEditValues } from "./EventEdit";
 import { useEffect, useState } from "react";
+import { EditOutlined } from "@ant-design/icons";
 import {
   Button,
   Alert,
   Select,
   Descriptions,
   Drawer,
-  Form,
   Input,
   Popconfirm,
   Space,
   Switch,
   message,
 } from "antd";
-import dayjs from "dayjs";
 import { readableEventNotes } from "../eventText";
-import { eventKinds, roleAllowsEvent } from "../eventKinds";
+import { roleAllowsEvent } from "../eventKinds";
 import { api, json } from "../api";
+import { serviceDate } from "../calendarDates";
 import type { CalendarEvent, Member, Profile, Slot } from "../types";
 
 type Props = {
@@ -31,7 +31,8 @@ type Props = {
   canParticipate: boolean;
   demo: boolean;
   onClose: () => void;
-  onSaved: () => void;
+  onRefresh: (eventId: number, updated?: CalendarEvent) => Promise<void>;
+  onDeleted: () => void;
 };
 export default function EventDetails({
   event,
@@ -44,10 +45,11 @@ export default function EventDetails({
   canParticipate,
   demo,
   onClose,
-  onSaved,
+  onRefresh,
+  onDeleted,
 }: Props) {
-  const [form] = Form.useForm();
   const [saving, setSaving] = useState(false);
+  const [editingEvent, setEditingEvent] = useState<CalendarEvent | null>(null);
   const [roles, setRoles] = useState<{ id: number; name: string }[]>([]);
   const [roleId, setRoleId] = useState<number>();
   const [personRoleId, setPersonRoleId] = useState<number>();
@@ -57,6 +59,9 @@ export default function EventDetails({
   const [clothingText, setClothingText] = useState("");
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
   const [notificationsLoading, setNotificationsLoading] = useState(true);
+  const assignmentKey = event?.role_slots
+    .map((slot) => `${slot.id}:${slot.user_ministry_role_id}`)
+    .join(",");
   useEffect(() => {
     let active = true;
     setNotificationsLoading(true);
@@ -81,7 +86,7 @@ export default function EventDetails({
     return () => {
       active = false;
     };
-  }, [event?.event_id, demo]);
+  }, [event?.event_id, assignmentKey, demo]);
   const toggleNotifications = async (enabled: boolean) => {
     if (!event || demo) return;
     setNotificationsLoading(true);
@@ -103,7 +108,8 @@ export default function EventDetails({
     try {
       await api(`/portal/events/${event.event_id}`, { method: "DELETE" });
       notice.success("Событие удалено");
-      finish();
+      onClose();
+      onDeleted();
     } catch (error) {
       notice.error((error as Error).message);
     } finally {
@@ -111,9 +117,16 @@ export default function EventDetails({
     }
   };
   useEffect(() => {
-    setCanEditContent(false);
     setSongsText(event?.songs_text || "");
     setClothingText(event?.clothing_text || "");
+  }, [
+    event?.event_id,
+    event?.content_revision,
+    event?.songs_text,
+    event?.clothing_text,
+  ]);
+  useEffect(() => {
+    setCanEditContent(false);
     if (!event || demo) return;
     let active = true;
     void api<{ can_edit: boolean }>(
@@ -128,7 +141,7 @@ export default function EventDetails({
     return () => {
       active = false;
     };
-  }, [event?.event_id, event?.content_revision, demo]);
+  }, [event?.event_id, assignmentKey, demo]);
   const saveContent = async () => {
     if (!event) return;
     setSaving(true);
@@ -145,7 +158,7 @@ export default function EventDetails({
       notice.success(
         "Информация сохранена. Уведомления поставлены в очередь участникам",
       );
-      finish();
+      await onRefresh(event.event_id);
     } catch (error) {
       setFailure(
         error instanceof Error ? error.message : "Не удалось сохранить",
@@ -154,25 +167,29 @@ export default function EventDetails({
       setSaving(false);
     }
   };
-  const setKind = async (kind: string) => {
-    if (!event || demo) return;
+  const saveDetails = async (values: EventEditValues) => {
+    if (!editingEvent?.revision) return;
     setSaving(true);
-    setFailure("");
+    const eventId = editingEvent.event_id;
     try {
-      await api(
-        `/portal/events/${event.event_id}/kind`,
-        json("PUT", { event_kind: kind }),
+      const updated = await api<CalendarEvent>(
+        `/portal/events/${eventId}`,
+        json("PUT", { ...values, revision: editingEvent.revision }),
       );
-      finish();
+      await onRefresh(eventId, updated);
+      setEditingEvent(null);
+      notice.success("Событие сохранено");
     } catch (error) {
-      setFailure(
-        error instanceof Error ? error.message : "Не удалось сохранить",
-      );
+      if ((error as { status?: number }).status === 409) {
+        await onRefresh(eventId);
+      }
+      throw error;
     } finally {
       setSaving(false);
     }
   };
   useEffect(() => {
+    setEditingEvent(null);
     setRoleId(undefined);
     setPersonRoleId(undefined);
     setFailure("");
@@ -216,7 +233,9 @@ export default function EventDetails({
           ? "Служитель назначен на событие"
           : "Место добавлено в состав",
       );
-      finish();
+      setRoleId(undefined);
+      setPersonRoleId(undefined);
+      await onRefresh(event.event_id);
     } catch (error) {
       setFailure(
         error instanceof Error
@@ -228,57 +247,6 @@ export default function EventDetails({
     }
   };
   const [notice, contextHolder] = message.useMessage();
-  useEffect(() => {
-    if (event)
-      form.setFieldsValue({
-        rehearsal_at: event.rehearsal_at ? dayjs(event.rehearsal_at) : null,
-        remindEvent: !!event.event_reminder_at,
-        remindRehearsal: !!event.rehearsal_reminder_at,
-      });
-  }, [
-    event?.event_id,
-    event?.rehearsal_at,
-    event?.event_reminder_at,
-    event?.rehearsal_reminder_at,
-    form,
-  ]);
-  const finish = () => {
-    onSaved();
-    onClose();
-  };
-  const saveSchedule = async () => {
-    if (!event) return;
-    setSaving(true);
-    try {
-      const values = await form.validateFields();
-      if (values.remindRehearsal && !values.rehearsal_at) {
-        notice.error("Сначала укажите дату репетиции");
-        return;
-      }
-      if (demo) {
-        notice.info("Настройки в демо не сохраняются");
-        return;
-      }
-      await api(
-        `/events/${event.event_id}/schedule`,
-        json("PUT", {
-          rehearsal_at: values.rehearsal_at?.format() ?? null,
-          event_reminder_at: values.remindEvent
-            ? dayjs(event.starts_at).subtract(1, "day").format()
-            : null,
-          rehearsal_reminder_at:
-            values.remindRehearsal && values.rehearsal_at
-              ? values.rehearsal_at.subtract(1, "day").format()
-              : null,
-        }),
-      );
-      finish();
-    } catch (error) {
-      if (error instanceof Error) notice.error(error.message);
-    } finally {
-      setSaving(false);
-    }
-  };
   const participation = async (slot: Slot, withdraw = false) => {
     if (!event) return;
     if (demo) {
@@ -305,82 +273,104 @@ export default function EventDetails({
             ? { method: "DELETE" }
             : json("PUT", { ministry_role_id: slot.ministry_role_id }),
         );
-      finish();
+      await onRefresh(event.event_id);
     } catch (error) {
       notice.error((error as Error).message);
     } finally {
       setSaving(false);
     }
   };
-  return (
-    <Drawer
-      title={event?.event_name}
-      open={!!event}
-      onClose={onClose}
-      width={430}
-    >
-      {contextHolder}
-      <section style={{ marginBottom: 24 }}>
-        <Space wrap>
-          <Switch
-            aria-label="Уведомления об этом событии"
-            checked={notificationsEnabled}
-            loading={notificationsLoading}
-            disabled={demo || notificationsLoading}
-            onChange={(value) => void toggleNotifications(value)}
-          />
-          <span>Уведомления об этом событии</span>
-        </Space>
-        <p className="subtle">
-          Для своих назначений включены по умолчанию. Доставку на устройство
-          можно включить в «Доступности» → «Настройки уведомлений».
-        </p>
-      </section>
-      <Descriptions
-        column={1}
-        items={[
-          {
-            key: "date",
-            label: "Начало",
-            children: dayjs(event?.starts_at).format("DD MMMM YYYY, HH:mm"),
-          },
-          {
-            key: "rehearsal",
-            label: "Репетиция",
-            children: event?.rehearsal_at
-              ? dayjs(event.rehearsal_at).format("DD MMMM, HH:mm")
-              : "Не назначена",
-          },
-          {
-            key: "notes",
-            label: "Заметки",
-            children: (
-              <div className="event-notes">
-                {event?.additional_info
-                  ? readableEventNotes(event.additional_info)
-                  : "Нет заметок"}
-              </div>
-            ),
-          },
-        ]}
-      />
-      <h3>Вид собрания</h3>
-      {canManage ? (
-        <Select
-          style={{ width: "100%" }}
-          options={eventKinds}
-          disabled={saving || demo}
-          value={event?.event_kind || "other"}
-          onChange={(value) => void setKind(value)}
+  const drawer = {
+    className: "event-details-drawer",
+    open: !!event,
+    onClose: () => {
+      setEditingEvent(null);
+      onClose();
+    },
+    width: "min(100vw, 430px)",
+  };
+  if (canManage && editingEvent && editingEvent.event_id === event?.event_id) {
+    return (
+      <Drawer {...drawer} title="Редактировать событие">
+        {contextHolder}
+        <EventEdit
+          event={editingEvent}
+          saving={saving}
+          onSave={saveDetails}
+          onCancel={() => setEditingEvent(null)}
         />
-      ) : (
-        <p>
-          {eventKinds.find((kind) => kind.value === event?.event_kind)?.label ||
-            "Другое событие"}
-        </p>
+      </Drawer>
+    );
+  }
+
+  return (
+    <Drawer {...drawer} title={event?.event_name}>
+      {contextHolder}
+      {canManage && event?.revision && !demo && (
+        <Button
+          block
+          icon={<EditOutlined />}
+          disabled={saving}
+          style={{ marginBottom: 16 }}
+          onClick={() => setEditingEvent(event)}
+        >
+          Редактировать событие
+        </Button>
       )}
-      <h3>Песни и одежда</h3>
-      {canEditContent ? (
+      {event && (
+        <Descriptions
+          size="small"
+          column={1}
+          items={[
+            {
+              key: "date",
+              label: "Начало",
+              children: serviceDate(event.starts_at).format(
+                "D MMMM YYYY, HH:mm",
+              ),
+            },
+            ...(event.rehearsal_at
+              ? [
+                  {
+                    key: "rehearsal",
+                    label: "Репетиция",
+                    children: serviceDate(event.rehearsal_at).format(
+                      "D MMMM, HH:mm",
+                    ),
+                  },
+                ]
+              : []),
+            ...(event.additional_info
+              ? [
+                  {
+                    key: "notes",
+                    label: "Заметки для команды",
+                    children: (
+                      <div className="event-notes">
+                        {readableEventNotes(event.additional_info)}
+                      </div>
+                    ),
+                  },
+                ]
+              : []),
+          ]}
+        />
+      )}
+      <section className="event-notifications-control">
+        <span>Уведомления об этом событии</span>
+        <Switch
+          size="small"
+          aria-label="Уведомления об этом событии"
+          checked={notificationsEnabled}
+          loading={notificationsLoading}
+          disabled={demo || notificationsLoading}
+          onChange={(value) => void toggleNotifications(value)}
+        />
+      </section>
+      {(canEditContent || event?.songs_text || event?.clothing_text) && (
+        <h3>Песни и одежда</h3>
+      )}
+      {canEditContent && (
         <>
           <label htmlFor="event-songs">Список песен</label>
           <Input.TextArea
@@ -406,19 +396,17 @@ export default function EventDetails({
             Сохранить и уведомить участников
           </Button>
         </>
-      ) : (
+      )}
+      {!canEditContent && event?.songs_text && (
         <>
           <strong>Список песен</strong>
-          <p className="event-notes">
-            {event?.songs_text || "Ведущий ещё не добавил список"}
-          </p>
+          <p className="event-notes">{event.songs_text}</p>
+        </>
+      )}
+      {!canEditContent && event?.clothing_text && (
+        <>
           <strong>Одежда</strong>
-          <p className="event-notes">
-            {event?.clothing_text || "Пока не указана"}
-          </p>
-          <p className="subtle">
-            Изменяет назначенный на это событие ведущий вокалист.
-          </p>
+          <p className="event-notes">{event.clothing_text}</p>
         </>
       )}
       <h3>Участники события</h3>
@@ -521,8 +509,12 @@ export default function EventDetails({
                   showSearch
                   optionFilterProp="label"
                   className="event-assignment-person"
+                  disabled={saving}
                   value={slot.user_ministry_role_id ?? undefined}
-                  onChange={(value) => void onAssign(slot, value).then(onClose)}
+                  onChange={(value) => {
+                    setSaving(true);
+                    void onAssign(slot, value).finally(() => setSaving(false));
+                  }}
                   options={members.flatMap((member) =>
                     member.roles
                       .filter(
@@ -579,37 +571,6 @@ export default function EventDetails({
           </div>
         );
       })}
-      {canManage && (
-        <>
-          <h3>Репетиция и напоминания</h3>
-          <Form name="event_schedule" form={form} layout="vertical">
-            <Form.Item name="rehearsal_at" label="Дата репетиции">
-              <DateTimeInput />
-            </Form.Item>
-            <Form.Item
-              name="remindEvent"
-              label="Напомнить о служении за сутки и два часа"
-              valuePropName="checked"
-            >
-              <Switch />
-            </Form.Item>
-            <Form.Item
-              name="remindRehearsal"
-              label="Напомнить о репетиции за сутки и два часа"
-              valuePropName="checked"
-            >
-              <Switch />
-            </Form.Item>
-            <Button
-              type="primary"
-              loading={saving}
-              onClick={() => void saveSchedule()}
-            >
-              Сохранить настройки
-            </Button>
-          </Form>
-        </>
-      )}
       {canManage && (
         <Popconfirm
           title="Удалить событие?"

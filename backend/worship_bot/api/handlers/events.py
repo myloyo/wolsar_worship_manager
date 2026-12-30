@@ -44,6 +44,7 @@ from worship_bot.application.services import (
     ParticipantService,
     ScheduleService,
 )
+from worship_bot.domain.calendar_dates import as_utc
 from worship_bot.domain.entities import EventCalendarItem, EventRoleSlot
 from worship_bot.domain.enums import ConfirmationStatus
 
@@ -71,19 +72,22 @@ def map_calendar_item(item: EventCalendarItem) -> EventCalendarItemRead:
     return EventCalendarItemRead(
         event_id=event.id,
         event_name=event.event_name,
-        starts_at=event.event_date,
+        starts_at=as_utc(event.event_date),
         event_kind=event.event_kind,
         songs_text=event.songs_text,
         clothing_text=event.clothing_text,
         content_revision=event.content_revision,
+        revision=as_utc(event.updated_at) if event.updated_at is not None else None,
         church_id=event.church_id,
         church_ministry_id=event.church_ministry_id,
         event_series_id=event.event_series_id,
         additional_info=event.additional_info,
         song_ids=list(item.song_ids),
-        rehearsal_at=event.rehearsal_at,
-        event_reminder_at=event.event_reminder_at,
-        rehearsal_reminder_at=event.rehearsal_reminder_at,
+        rehearsal_at=as_utc(event.rehearsal_at) if event.rehearsal_at else None,
+        event_reminder_at=as_utc(event.event_reminder_at) if event.event_reminder_at else None,
+        rehearsal_reminder_at=(
+            as_utc(event.rehearsal_reminder_at) if event.rehearsal_reminder_at else None
+        ),
         role_slots=[map_event_role_slot(slot) for slot in item.role_slots],
     )
 
@@ -224,6 +228,7 @@ async def create_event_series(
         InvalidRecurrenceRuleError,
         EventSeriesValidationError,
         EventSongsNotAllowedError,
+        RoleAssignmentMismatchError,
     ) as error:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)

@@ -7,7 +7,9 @@ import { Alert, Button, Card, Form, Input, Segmented } from "antd";
 type Props = {
   busy: boolean;
   failure: string;
-  onLogin: (code: string) => void;
+  reset: { needsLogin: boolean } | null;
+  onResetPassword: (password: string, login?: string) => Promise<void>;
+  onCancelReset: () => void;
   onPasswordLogin: (login: string, password: string) => Promise<void>;
   onDemo: () => void;
   onRegister: (values: RegistrationValues) => Promise<void>;
@@ -15,12 +17,14 @@ type Props = {
 export default function Login({
   busy,
   failure,
-  onLogin,
+  reset,
+  onResetPassword,
+  onCancelReset,
   onPasswordLogin,
   onRegister,
   onDemo,
 }: Props) {
-  const [code, setCode] = useState("");
+  const [showRecoveryHelp, setShowRecoveryHelp] = useState(false);
   const [mode, setMode] = useState("password");
   return (
     <main className="login-page">
@@ -55,20 +59,23 @@ export default function Login({
       <Card className="login-card">
         <span className="eyebrow">ДОБРО ПОЖАЛОВАТЬ</span>
         <h2>
-          {mode === "register"
-            ? "Личный аккаунт"
-            : "Вход в рабочее пространство"}
+          {reset
+            ? "Новый пароль"
+            : mode === "register"
+              ? "Личный аккаунт"
+              : "Вход в рабочее пространство"}
         </h2>
-        <Segmented
-          block
-          value={mode}
-          onChange={setMode}
-          options={[
-            { label: "Вход", value: "password" },
-            { label: "Регистрация", value: "register" },
-            { label: "Через Telegram", value: "telegram" },
-          ]}
-        />
+        {!reset && (
+          <Segmented
+            block
+            value={mode}
+            onChange={setMode}
+            options={[
+              { label: "Вход", value: "password" },
+              { label: "Регистрация", value: "register" },
+            ]}
+          />
+        )}
         {failure && (
           <Alert
             type="error"
@@ -77,17 +84,76 @@ export default function Login({
             style={{ marginTop: 16 }}
           />
         )}
-        {mode === "register" ? (
+        {reset ? (
+          <Form
+            name="password_reset"
+            layout="vertical"
+            style={{ marginTop: 20 }}
+            onFinish={(values) =>
+              void onResetPassword(values.password, values.login)
+            }
+          >
+            {reset.needsLogin && (
+              <Form.Item
+                name="login"
+                label="Придумайте логин"
+                rules={[
+                  {
+                    required: true,
+                    pattern: /^[a-zA-Z0-9][a-zA-Z0-9_.-]{2,63}$/,
+                    message:
+                      "Используйте 3–64 латинские буквы, цифры или . _ -",
+                  },
+                ]}
+              >
+                <Input autoComplete="username" maxLength={64} />
+              </Form.Item>
+            )}
+            <Form.Item
+              name="password"
+              label="Новый пароль"
+              rules={[
+                {
+                  required: true,
+                  min: 10,
+                  max: 128,
+                  message: "От 10 до 128 символов",
+                },
+              ]}
+            >
+              <Input.Password autoComplete="new-password" maxLength={128} />
+            </Form.Item>
+            <Form.Item
+              name="repeat_password"
+              label="Повторите пароль"
+              dependencies={["password"]}
+              rules={[
+                { required: true, message: "Повторите пароль" },
+                ({ getFieldValue }) => ({
+                  validator: async (rule, value) => {
+                    if (value !== getFieldValue("password"))
+                      throw new Error("Пароли не совпадают");
+                  },
+                }),
+              ]}
+            >
+              <Input.Password autoComplete="new-password" maxLength={128} />
+            </Form.Item>
+            <Button block type="primary" htmlType="submit" loading={busy}>
+              Сохранить пароль и войти
+            </Button>
+            <Button block type="link" disabled={busy} onClick={onCancelReset}>
+              Вернуться ко входу
+            </Button>
+          </Form>
+        ) : mode === "register" ? (
           <RegisterForm busy={busy} onRegister={onRegister} />
-        ) : mode === "password" ? (
+        ) : (
           <>
-            <p>
-              Войдите с логином и паролем, которые вы настроили в личной
-              карточке.
-            </p>
             <Form
               name="password_login"
               layout="vertical"
+              style={{ marginTop: 20 }}
               onFinish={(values) =>
                 void onPasswordLogin(values.login, values.password)
               }
@@ -119,58 +185,26 @@ export default function Login({
                 Войти
               </Button>
             </Form>
-            <p>
-              Ещё не настроили пароль? Войдите через привязанный Telegram или
-              получите ссылку у администратора сервера, затем откройте «Моя
-              карточка → Вход в аккаунт».
-            </p>
-          </>
-        ) : (
-          <>
-            <p>
-              Откройте нашего Telegram-бота{" "}
-              <a
-                href="https://t.me/wolsar_worship_bot"
-                target="_blank"
-                rel="noreferrer"
-              >
-                @wolsar_worship_bot
-              </a>
-              . Он помогает смотреть расписание и получать напоминания о
-              служении.
-            </p>
-            <p>
-              Если Telegram уже привязан, отправьте боту <b>/login</b> и
-              откройте полученную ссылку. Привязать Telegram можно после входа
-              на сайт в разделе «Моя карточка». Новый аккаунт создаётся во
-              вкладке «Регистрация».
-            </p>
-            <Form layout="vertical" onFinish={() => onLogin(code.trim())}>
-              <Form.Item label="Или вставьте код из ссылки">
-                <Input
-                  value={code}
-                  onChange={(event) => setCode(event.target.value)}
-                  autoComplete="off"
-                  placeholder="Код входа"
-                />
-              </Form.Item>
-              <Button
-                type="primary"
-                block
-                htmlType="submit"
-                loading={busy}
-                disabled={!code.trim()}
-              >
-                Войти в пространство
-              </Button>
-            </Form>
+            <Button
+              type="link"
+              block
+              onClick={() => setShowRecoveryHelp((value) => !value)}
+            >
+              Забыли пароль?
+            </Button>
+            {showRecoveryHelp && (
+              <Alert
+                showIcon
+                type="info"
+                message="Попросите администратора вашей команды выдать ссылку для восстановления входа. По ней вы сможете задать новый пароль."
+              />
+            )}
           </>
         )}
-        <Button type="link" block onClick={onDemo}>
-          Посмотреть пример интерфейса ↗
-        </Button>
-        {mode === "telegram" && (
-          <small>Ссылка действует 5 минут и используется один раз.</small>
+        {!reset && (
+          <Button type="link" block onClick={onDemo}>
+            Посмотреть пример интерфейса ↗
+          </Button>
         )}
       </Card>
     </main>

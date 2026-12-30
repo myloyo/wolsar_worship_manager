@@ -47,6 +47,16 @@ class MinistryService:
             raise AccessDeniedError("Only church administrators can add a ministry")
         return await self.repository.add_to_church(church_id, ministry_type_id)
 
+    async def create_church_team(
+        self, actor_user_id: int, church_id: int, name: str
+    ) -> ChurchMinistry:
+        if not await self.church_repository.exists(church_id):
+            raise ChurchNotFoundError(church_id)
+        access_level = await self.repository.church_access_level(actor_user_id, church_id)
+        if access_level not in {"admin", "developer"}:
+            raise AccessDeniedError("Только администратор церкви может создавать команды")
+        return await self.repository.create_church_team(church_id, name, actor_user_id)
+
     async def create_role(
         self,
         actor_user_id: int,

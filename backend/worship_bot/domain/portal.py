@@ -19,6 +19,7 @@ class Member:
     roles: list[MemberRole]
     notification_status: str = "needs_setup"
     notifications_checked_at: datetime | None = None
+    avatar_url: str | None = None
 
 
 @dataclass
@@ -37,6 +38,8 @@ class Profile:
     surname: str
     birthday_date: date | None
     ministries: list[MinistrySummary]
+    avatar_url: str | None = None
+    cover_url: str | None = None
 
 
 def permissions_for(access_level: str | None) -> list[str]:
@@ -46,11 +49,5 @@ def permissions_for(access_level: str | None) -> list[str]:
     if access_level in {"coordinator", "admin", "developer"}:
         permissions += ["manage_events", "manage_assignments"]
     if access_level in {"admin", "developer"}:
-        permissions += ["use_assistant", "manage_members"]
+        permissions += ["manage_members"]
     return permissions
-
-
-@dataclass
-class LoginTicket:
-    code: str
-    expires_at: datetime

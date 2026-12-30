@@ -62,16 +62,8 @@ class EventSeriesValidationError(ValueError):
     """Raised when an event series request is internally inconsistent."""
 
 
-class RegistrationDraftNotFoundError(LookupError):
-    """Raised when a registration draft is missing or belongs to another identity."""
-
-
-class RegistrationStepError(ValueError):
-    """Raised when submitted answers do not match the current registration step."""
-
-
-class ExternalAccountAlreadyLinkedError(ValueError):
-    """Raised when a platform account is already linked to another profile."""
+class EventDetailsConflictError(ValueError):
+    """Raised when the event was changed after the editor loaded."""
 
 
 class MinistryTypeAlreadyExistsError(ValueError):
@@ -84,9 +76,3 @@ class MinistryRoleAlreadyExistsError(ValueError):
 
 class AccessDeniedError(PermissionError):
     """Raised when the actor lacks permission for a ministry operation."""
-
-
-class PlanningProviderError(RuntimeError):
-    def __init__(self, message: str, code: str) -> None:
-        super().__init__(message)
-        self.code = code

@@ -1,7 +1,6 @@
 import argparse
 import asyncio
 import secrets
-from urllib.parse import urlencode
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,7 +17,7 @@ from worship_bot.infrastructure.models import (
     MinistryTypeRecord,
     UserRecord,
 )
-from worship_bot.infrastructure.repositories.portal import SqlPortalRepository
+from worship_bot.infrastructure.repositories.credentials import issue_password_reset
 
 
 async def create_first_admin(
@@ -31,7 +30,7 @@ async def create_first_admin(
     await session.execute(select(func.pg_advisory_xact_lock(74180621)))
     if await session.scalar(select(UserRecord.id).limit(1)) is not None:
         raise ValueError(
-            "Первоначальная настройка уже выполнена. Используйте --login ID для входа."
+            "Первоначальная настройка уже выполнена. Используйте --reset ID для восстановления."
         )
     church = await session.scalar(select(ChurchRecord).where(ChurchRecord.name == church_name))
     if church is None:
@@ -107,22 +106,19 @@ async def run(user_id: int | None) -> None:
                     ask("Название церкви", 150),
                     ask("Название служения", 150),
                 )
-            if await session.get(UserRecord, user_id) is None:
-                raise ValueError("Пользователь не найден")
-            ticket = await SqlPortalRepository(session).issue_login(user_id)
-            url = get_settings().web_url.rstrip("/") + "/#" + urlencode({"code": ticket.code})
-            print(f"Пользователь № {user_id}. Одноразовая ссылка действует 5 минут:\n{url}")
+            url = (await issue_password_reset(session, user_id, get_settings().web_url))[0]
+            print(f"Пользователь № {user_id}. Одноразовая ссылка действует 1 час.\n{url}")
     finally:
         await engine.dispose()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Первоначальная настройка и локальный вход")
-    parser.add_argument("--login", type=int, help="Выдать ссылку существующему пользователю")
+    parser = argparse.ArgumentParser(description="Первоначальная настройка и восстановление входа")
+    parser.add_argument("--reset", type=int, help="Выдать одноразовую ссылку для смены пароля")
     args = parser.parse_args()
     try:
-        asyncio.run(run(args.login))
-    except ValueError as error:
+        asyncio.run(run(args.reset))
+    except (ValueError, LookupError) as error:
         parser.exit(1, str(error) + "\n")
 
 

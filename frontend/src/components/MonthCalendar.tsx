@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { Empty, Modal, Spin } from "antd";
-import dayjs, { type Dayjs } from "dayjs";
+import { RightOutlined } from "@ant-design/icons";
+import type { Dayjs } from "dayjs";
+import { serviceDate, serviceNow } from "../calendarDates";
 import type { CalendarEvent } from "../types";
 
 export default function MonthCalendar({
@@ -22,7 +24,12 @@ export default function MonthCalendar({
     start.subtract(offset, "day").add(index, "day"),
   );
   const daily = (day: Dayjs) =>
-    events.filter((event) => dayjs(event.starts_at).isSame(day, "day"));
+    events.filter(
+      (event) =>
+        serviceDate(event.starts_at).format("YYYY-MM-DD") ===
+        day.format("YYYY-MM-DD"),
+    );
+  const today = serviceNow().format("YYYY-MM-DD");
   return (
     <Spin spinning={busy}>
       <div className="month-calendar" aria-label="Календарь событий месяца">
@@ -37,20 +44,22 @@ export default function MonthCalendar({
             <button
               key={day.format("YYYY-MM-DD")}
               type="button"
-              className={`calendar-day ${day.month() !== month.month() ? "outside-month" : ""} ${day.isSame(dayjs(), "day") ? "today" : ""}`}
+              className={`calendar-day ${day.month() !== month.month() ? "outside-month" : ""} ${day.format("YYYY-MM-DD") === today ? "today" : ""}`}
               aria-label={`${day.format("D MMMM")}, событий: ${items.length}`}
               onClick={() => setDate(day)}
             >
               <strong>{day.date()}</strong>
               {items.slice(0, 3).map((event) => (
                 <span className="calendar-event-preview" key={event.event_id}>
-                  <time>{dayjs(event.starts_at).format("HH:mm")}</time>{" "}
+                  <time dateTime={event.starts_at}>
+                    {serviceDate(event.starts_at).format("HH:mm")}
+                  </time>
                   <span className="calendar-event-title">
                     {event.event_name}
                   </span>
                 </span>
               ))}
-              {items.length > 3 && <small>Ещё {items.length - 3}</small>}
+              {items.length > 3 && <small>+{items.length - 3}</small>}
             </button>
           );
         })}
@@ -69,15 +78,17 @@ export default function MonthCalendar({
             <button
               key={event.event_id}
               className="calendar-event-link"
+              type="button"
               onClick={() => {
                 setDate(null);
                 onEvent(event);
               }}
             >
-              <strong>
-                {dayjs(event.starts_at).format("HH:mm")} · {event.event_name}
-              </strong>
-              <span>Состав, репетиция, песни и одежда →</span>
+              <time dateTime={event.starts_at}>
+                {serviceDate(event.starts_at).format("HH:mm")}
+              </time>
+              <strong>{event.event_name}</strong>
+              <RightOutlined aria-hidden="true" />
             </button>
           ))}
       </Modal>

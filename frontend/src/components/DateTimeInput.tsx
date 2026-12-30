@@ -1,6 +1,7 @@
 import { DatePicker, TimePicker } from "antd";
 import dayjs, { type Dayjs } from "dayjs";
 import type { CSSProperties } from "react";
+import { withStartTime } from "../eventTemplates";
 
 type Props = {
   value?: Dayjs | null;
@@ -8,6 +9,7 @@ type Props = {
   style?: CSSProperties;
   id?: string;
   minDate?: Dayjs;
+  defaultTime?: string;
 };
 export default function DateTimeInput({
   value,
@@ -15,6 +17,7 @@ export default function DateTimeInput({
   style,
   id,
   minDate,
+  defaultTime,
 }: Props) {
   return (
     <div className="date-time-input" style={style}>
@@ -34,10 +37,10 @@ export default function DateTimeInput({
         onChange={(date) =>
           onChange?.(
             date
-              ? date
-                  .hour(value?.hour() ?? 0)
-                  .minute(value?.minute() ?? 0)
-                  .second(0)
+              ? withStartTime(
+                  date,
+                  value?.format("HH:mm") ?? defaultTime ?? "00:00",
+                )
               : null,
           )
         }
@@ -46,7 +49,8 @@ export default function DateTimeInput({
         aria-label="Время"
         value={value}
         format="HH:mm"
-        placeholder="Время"
+        placeholder={defaultTime ?? "Время"}
+        disabled={defaultTime && !value ? true : undefined}
         needConfirm={false}
         placement="topLeft"
         popupAlign={{

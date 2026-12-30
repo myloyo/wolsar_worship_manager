@@ -1,13 +1,10 @@
-import hashlib
-import secrets
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from worship_bot.application.exceptions import AccessDeniedError, ParticipantNotFoundError
 from worship_bot.domain.portal import (
-    LoginTicket,
     Member,
     MemberRole,
     MinistrySummary,
@@ -17,16 +14,19 @@ from worship_bot.domain.portal import (
 from worship_bot.infrastructure.models import (
     ChurchMinistryRecord,
     ChurchRecord,
-    ExternalAccountRecord,
     MinistryMembershipRecord,
     MinistryRoleRecord,
     MinistryTypeRecord,
+    ProfileImageRecord,
     UserMinistryRoleRecord,
     UserRecord,
 )
-from worship_bot.infrastructure.models.portal import LoginCodeRecord
 from worship_bot.infrastructure.models.web_push import PushSubscriptionRecord
 from worship_bot.infrastructure.repositories.ministries import SqlMinistryRepository
+
+
+def profile_image_url(user_id: int, kind: str, updated_at: datetime) -> str:
+    return f"/api/v1/portal/users/{user_id}/images/{kind}?v={updated_at.isoformat()}"
 
 
 class SqlPortalRepository:
@@ -69,7 +69,21 @@ class SqlPortalRepository:
             ministries.append(
                 MinistrySummary(row.id, row.name, row.church_name, access, permissions_for(access))
             )
-        return Profile(user.id, user.name, user.surname, user.birthday_date, ministries)
+        images = await self.session.execute(
+            select(ProfileImageRecord.kind, ProfileImageRecord.updated_at).where(
+                ProfileImageRecord.user_id == user_id
+            )
+        )
+        urls = {kind: profile_image_url(user_id, kind, updated_at) for kind, updated_at in images}
+        return Profile(
+            user.id,
+            user.name,
+            user.surname,
+            user.birthday_date,
+            ministries,
+            avatar_url=urls.get("avatar"),
+            cover_url=urls.get("cover"),
+        )
 
     async def members(self, ministry_id: int) -> list[Member]:
         rows = await self.session.execute(
@@ -106,6 +120,17 @@ class SqlPortalRepository:
             .group_by(PushSubscriptionRecord.user_id)
         )
         push_checks = {user_id: checked_at for user_id, checked_at in push_rows}
+        people = list(rows)
+        avatars = await self.session.execute(
+            select(ProfileImageRecord.user_id, ProfileImageRecord.updated_at).where(
+                ProfileImageRecord.kind == "avatar",
+                ProfileImageRecord.user_id.in_(user.id for user, membership in people),
+            )
+        )
+        avatar_urls = {
+            user_id: profile_image_url(user_id, "avatar", updated_at)
+            for user_id, updated_at in avatars
+        }
         return [
             Member(
                 user.id,
@@ -122,43 +147,7 @@ class SqlPortalRepository:
                 if user.id in push_checks
                 else "needs_setup",
                 push_checks.get(user.id),
+                avatar_urls.get(user.id),
             )
-            for user, membership in rows
+            for user, membership in people
         ]
-
-    async def external_user(self, provider: str, external_id: str) -> int | None:
-        value = await self.session.scalar(
-            select(ExternalAccountRecord.user_id).where(
-                ExternalAccountRecord.provider == provider,
-                ExternalAccountRecord.external_user_id == external_id,
-            )
-        )
-        return int(value) if value is not None else None
-
-    async def issue_login(self, user_id: int) -> LoginTicket:
-        code = secrets.token_urlsafe(24)
-        expires_at = datetime.now(UTC) + timedelta(minutes=5)
-        self.session.add(
-            LoginCodeRecord(
-                code_hash=hashlib.sha256(code.encode()).hexdigest(),
-                user_id=user_id,
-                expires_at=expires_at,
-            )
-        )
-        await self.session.commit()
-        return LoginTicket(code, expires_at)
-
-    async def exchange_login(self, code: str) -> int | None:
-        now = datetime.now(UTC)
-        user_id = await self.session.scalar(
-            update(LoginCodeRecord)
-            .where(
-                LoginCodeRecord.code_hash == hashlib.sha256(code.encode()).hexdigest(),
-                LoginCodeRecord.used_at.is_(None),
-                LoginCodeRecord.expires_at > now,
-            )
-            .values(used_at=now)
-            .returning(LoginCodeRecord.user_id)
-        )
-        await self.session.commit()
-        return int(user_id) if user_id is not None else None

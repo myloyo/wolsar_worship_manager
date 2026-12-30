@@ -6,7 +6,11 @@
 	handle /api/* {
 		reverse_proxy api:8000
 	}
+	redir /office /office/ 308
+	handle_path /office/* {
+		reverse_proxy office-frontend:80
+	}
 	handle {
-		reverse_proxy frontend:80
+		reverse_proxy worship-frontend:80
 	}
 }

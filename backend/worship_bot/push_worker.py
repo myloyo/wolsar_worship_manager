@@ -2,11 +2,14 @@ import asyncio
 import hashlib
 import json
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from worship_bot.config import get_settings
+from worship_bot.domain.calendar_dates import SERVICE_TIMEZONE
+from worship_bot.infrastructure.birthday_notifications import birthday_push_message, queue_birthdays
 from worship_bot.infrastructure.database import engine, session_factory
 from worship_bot.infrastructure.event_notifications import (
     event_notification_enabled,
@@ -27,12 +30,34 @@ def job_fingerprint(job: NotificationJobRecord) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+async def push_message(
+    session: AsyncSession, job: NotificationJobRecord, today: date
+) -> dict[str, str] | None:
+    if job.notification_type == "birthday":
+        return await birthday_push_message(session, job, today)
+    if not await event_notification_enabled(session, job):
+        return None
+    rehearsal = job.notification_type.startswith("rehearsal")
+    return {
+        "title": "Репетиция" if rehearsal else "Ваше служение",
+        "body": str(
+            job.payload.get("text") or job.payload.get("event_name") or "Изменения в расписании"
+        ),
+        "url": "/schedule",
+        "tag": f"event-{job.event_id}-{job.notification_type}",
+    }
+
+
 async def deliver_pending() -> None:
     settings = get_settings()
     if not settings.vapid_private_key or not settings.vapid_public_key:
         return
     now = datetime.now(UTC)
+    local_now = now.astimezone(SERVICE_TIMEZONE)
+    day_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
     async with session_factory() as session:
+        await queue_birthdays(session, now)
+        await session.commit()
         subscriptions = list(
             await session.scalars(
                 select(PushSubscriptionRecord)
@@ -51,14 +76,16 @@ async def deliver_pending() -> None:
                         NotificationJobRecord.scheduled_at <= now,
                         NotificationJobRecord.scheduled_at >= now - timedelta(days=1),
                         NotificationJobRecord.scheduled_at >= subscription.created_at,
+                        or_(
+                            NotificationJobRecord.notification_type != "birthday",
+                            NotificationJobRecord.scheduled_at >= day_start,
+                        ),
                     )
                     .order_by(NotificationJobRecord.scheduled_at)
                     .limit(100)
                 )
             )
             for job in jobs:
-                if not await event_notification_enabled(session, job):
-                    continue
                 fingerprint = job_fingerprint(job)
                 delivery = await session.scalar(
                     select(PushDeliveryRecord).where(
@@ -67,6 +94,15 @@ async def deliver_pending() -> None:
                         PushDeliveryRecord.fingerprint == fingerprint,
                     )
                 )
+                if delivery is not None and (
+                    delivery.status == "sent"
+                    or delivery.attempts >= 5
+                    or delivery.retry_at.replace(tzinfo=UTC) > now
+                ):
+                    continue
+                message = await push_message(session, job, local_now.date())
+                if message is None:
+                    continue
                 if delivery is None:
                     delivery = PushDeliveryRecord(
                         subscription_id=subscription.id,
@@ -75,28 +111,12 @@ async def deliver_pending() -> None:
                         attempts=0,
                     )
                     session.add(delivery)
-                elif (
-                    delivery.status == "sent"
-                    or delivery.attempts >= 5
-                    or delivery.retry_at.replace(tzinfo=UTC) > now
-                ):
-                    continue
-                rehearsal = job.notification_type.startswith("rehearsal")
                 result = await asyncio.to_thread(
                     send_push,
                     subscription.endpoint,
                     subscription.p256dh,
                     subscription.auth,
-                    {
-                        "title": "Репетиция" if rehearsal else "Ваше служение",
-                        "body": str(
-                            job.payload.get("text")
-                            or job.payload.get("event_name")
-                            or "Изменения в расписании"
-                        ),
-                        "url": "/schedule",
-                        "tag": f"event-{job.event_id}-{job.notification_type}",
-                    },
+                    message,
                     settings,
                 )
                 delivery.attempts += 1

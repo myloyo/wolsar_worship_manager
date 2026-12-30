@@ -1,8 +1,7 @@
 from datetime import datetime
+from typing import Annotated
 
-from pydantic import BaseModel, Field
-
-from worship_bot.api.schemas import BotIdentity
+from pydantic import BaseModel, Field, StringConstraints
 
 
 class JoinRequest(BaseModel):
@@ -31,6 +30,15 @@ class DirectoryChurch(BaseModel):
     id: int
     name: str
     teams: list[DirectoryTeam]
+    can_create_team: bool = False
+
+
+class ChurchTeamCreate(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=150)]
+
+
+class ChurchTeamCreated(BaseModel):
+    id: int
 
 
 class MembershipRequestRead(BaseModel):
@@ -41,22 +49,3 @@ class MembershipRequestRead(BaseModel):
     role_ids: list[int]
     message: str | None
     created_at: datetime
-
-
-class AccountLinkCreate(BaseModel):
-    url: str
-    expires_at: datetime
-
-
-class BotAccountLink(BotIdentity):
-    code: str = Field(min_length=20, max_length=64)
-    username: str | None = Field(default=None, max_length=150)
-
-
-class AccountConnections(BaseModel):
-    telegram_linked: bool
-    telegram_username: str | None
-
-
-class BotJoinRequest(BotIdentity, JoinRequest):
-    church_ministry_id: int = Field(gt=0)

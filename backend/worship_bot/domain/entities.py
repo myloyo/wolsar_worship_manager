@@ -3,10 +3,8 @@ from datetime import date, datetime
 
 from worship_bot.domain.enums import (
     ConfirmationStatus,
-    IdentityProvider,
     InvitationStatus,
     NotificationStatus,
-    RegistrationStep,
     WorshipRole,
 )
 
@@ -39,6 +37,7 @@ class Event:
     songs_text: str = ""
     clothing_text: str = ""
     content_revision: int = 0
+    updated_at: datetime | None = None
 
 
 @dataclass
@@ -71,17 +70,6 @@ class MinistryRoleDefinition:
     code: str
     name: str
     created_by_user_id: int | None
-
-
-@dataclass
-class RegistrationDraft:
-    id: int
-    provider: IdentityProvider
-    external_user_id: str
-    external_username: str | None
-    current_step: RegistrationStep
-    status: str
-    registration_data: dict[str, object]
 
 
 @dataclass

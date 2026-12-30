@@ -63,27 +63,5 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
-  bot:
-    logging: *service-logging
-    build:
-      context: .
-      dockerfile: bot_service/Dockerfile
-    environment:
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?Set TELEGRAM_BOT_TOKEN in .env}
-      BOT_SERVICE_TOKEN: ${BOT_SERVICE_TOKEN:?Set BOT_SERVICE_TOKEN in .env}
-      LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      PYTHONUNBUFFERED: "1"
-      BACKEND_URL: http://api:8000/api/v1
-      OFFSET_FILE: /data/offset.txt
-      WEB_URL: ${WEB_URL:-http://localhost:8080}
-    volumes:
-      - bot_data:/data
-    depends_on:
-      api:
-        condition: service_healthy
-    restart: unless-stopped
-
-
 volumes:
   postgres_data:
-  bot_data:

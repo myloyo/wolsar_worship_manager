@@ -69,14 +69,7 @@ export default function LoginSettings({ demo }: { demo: boolean }) {
     }
   };
   return (
-    <section className="panel profile-form-panel">
-      <div className="section-heading">
-        <h2>Вход в аккаунт</h2>
-        <p>
-          Задайте логин и пароль, чтобы заходить на сайт без Telegram. Ваша
-          карточка и права сохранятся.
-        </p>
-      </div>
+    <>
       {demo && (
         <Alert
           type="info"
@@ -89,7 +82,7 @@ export default function LoginSettings({ demo }: { demo: boolean }) {
       {saved && (
         <Alert
           type="success"
-          message="Сохранено. Теперь вы можете входить по логину и паролю."
+          message="Пароль сохранён"
           style={{ marginBottom: 16 }}
         />
       )}
@@ -158,9 +151,9 @@ export default function LoginSettings({ demo }: { demo: boolean }) {
           <Input.Password autoComplete="new-password" maxLength={128} />
         </Form.Item>
         <Button type="primary" htmlType="submit" loading={busy}>
-          Сохранить способ входа
+          {credentials.has_password ? "Сменить пароль" : "Сохранить пароль"}
         </Button>
       </Form>
-    </section>
+    </>
   );
 }

@@ -1,19 +1,18 @@
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from io import BytesIO
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from PIL import Image
 from pydantic import SecretStr
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from worship_bot.api.routers.notifications import claim_notifications, notification_result
-from worship_bot.api.schemas import NotificationResult
 from worship_bot.api.security import create_access_token
 from worship_bot.application.exceptions import AccessDeniedError
-from worship_bot.application.services.planning import validate_proposal
 from worship_bot.config import Settings, get_settings
-from worship_bot.domain.planning import PlannedAssignment, PlannedEvent, ScheduleProposal
+from worship_bot.domain.calendar_dates import SERVICE_TIMEZONE, as_utc
 from worship_bot.domain.portal import permissions_for
 from worship_bot.infrastructure.database import get_session
 from worship_bot.infrastructure.event_notifications import (
@@ -29,7 +28,6 @@ from worship_bot.infrastructure.models import (
     EventRecord,
     EventRoleSlotRecord,
     EventSeriesRecord,
-    ExternalAccountRecord,
     MinistryMembershipRecord,
     MinistryRoleRecord,
     MinistryTypeRecord,
@@ -37,12 +35,220 @@ from worship_bot.infrastructure.models import (
     UserMinistryRoleRecord,
     UserRecord,
 )
-from worship_bot.infrastructure.models.portal import LoginCodeRecord
 from worship_bot.infrastructure.notification_queue import queue_event_reminders
 from worship_bot.infrastructure.repositories.events import SqlEventCalendarRepository
-from worship_bot.infrastructure.repositories.planning import SqlPlanningRepository
 from worship_bot.infrastructure.repositories.portal import SqlPortalRepository
 from worship_bot.main import app
+
+
+def authenticate(client: AsyncClient, user_id: int) -> None:
+    settings = Settings(jwt_secret=SecretStr("test-secret-with-at-least-32-characters"))
+    client.cookies.clear()
+    client.cookies.set("access_token", create_access_token(user_id, settings), domain="test.local")
+
+
+@pytest.fixture
+def upcoming_month() -> datetime:
+    future = datetime.now(SERVICE_TIMEZONE) + timedelta(days=65)
+    return future.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+async def test_batch_templates_keep_team_time_and_skip_existing_dates(
+    portal_http: AsyncClient, portal_session: AsyncSession, upcoming_month: datetime
+) -> None:
+    # Arrange
+    authenticate(portal_http, 1)
+    path = "/api/v1/portal/ministries/1/templates"
+    assert (await portal_http.get(path)).json() == []
+    template = await portal_http.post(
+        path,
+        json={
+            "name": "Утренняя молитва",
+            "start_time": "10:30",
+            "event_kind": "prayer",
+            "additional_info": "Собираемся у входа",
+            "rehearsal_offset_minutes": 30,
+            "role_slots": [{"ministry_role_id": 1, "slot_number": 1}],
+        },
+    )
+    assert template.status_code == 201
+    dates = [upcoming_month.date(), upcoming_month.date() + timedelta(days=7)]
+    payload = {
+        "month": upcoming_month.strftime("%Y-%m"),
+        "templates": [{"template_id": template.json()["id"], "dates": [str(day) for day in dates]}],
+    }
+
+    # Act
+    created = await portal_http.post(path + "/month", json=payload)
+    replay = await portal_http.post(path + "/month", json=payload)
+    events = list(
+        await portal_session.scalars(select(EventRecord).order_by(EventRecord.event_date))
+    )
+    slots = list(await portal_session.scalars(select(EventRoleSlotRecord)))
+
+    # Assert
+    assert created.status_code == 201 and created.json() == {"created": 2, "skipped": 0}
+    assert replay.status_code == 201 and replay.json() == {"created": 0, "skipped": 2}
+    assert len(events) == len(slots) == 2
+    for event, date in zip(events, dates, strict=True):
+        starts = event.event_date.replace(tzinfo=event.event_date.tzinfo or UTC).astimezone(
+            SERVICE_TIMEZONE
+        )
+        assert starts.date() == date and starts.strftime("%H:%M") == "10:30"
+        assert event.event_kind == "prayer" and event.additional_info == "Собираемся у входа"
+        assert event.rehearsal_at == event.event_date - timedelta(minutes=30)
+    assert all(slot.user_ministry_role_id is None for slot in slots)
+
+
+async def test_assignment_draft_uses_rotation_and_leaves_existing_assignments(
+    portal_http: AsyncClient, portal_session: AsyncSession, upcoming_month: datetime
+) -> None:
+    # Arrange
+    portal_session.add(UserRecord(id=3, name="Another", surname="Singer", church_id=1))
+    await portal_session.flush()
+    portal_session.add_all(
+        [
+            ChurchMembershipRecord(id=3, church_id=1, user_id=3),
+            MinistryMembershipRecord(id=3, church_ministry_id=1, user_id=3),
+        ]
+    )
+    await portal_session.flush()
+    portal_session.add(
+        UserMinistryRoleRecord(
+            id=2,
+            church_membership_id=3,
+            ministry_membership_id=3,
+            ministry_role_id=1,
+            allowed_event_kinds=["sunday"],
+        )
+    )
+    start = upcoming_month.astimezone(UTC)
+    events = [
+        EventRecord(
+            event_name=name,
+            event_kind=kind,
+            event_date=start + timedelta(days=offset, hours=12),
+            church_id=1,
+            church_ministry_id=1,
+        )
+        for name, kind, offset in (
+            ("Previous", "sunday", -7),
+            ("First", "sunday", 0),
+            ("Second", "sunday", 7),
+            ("Prayer", "prayer", 14),
+        )
+    ]
+    portal_session.add_all(events)
+    await portal_session.flush()
+    slots = [EventRoleSlotRecord(event_id=event.id, ministry_role_id=1) for event in events]
+    slots[0].user_ministry_role_id = 1
+    slots[0].confirmation_status = "confirmed"
+    portal_session.add_all(slots)
+    await portal_session.commit()
+    authenticate(portal_http, 1)
+    path = "/api/v1/portal/ministries/1/assignment-draft"
+    month = upcoming_month.strftime("%Y-%m")
+
+    # Act
+    draft = await portal_http.get(path, params={"month": month})
+    assert draft.status_code == 200, draft.text
+    proposed = draft.json()
+    assert [item["user_ministry_role_id"] for item in proposed] == [2, 1, 1]
+    assert slots[1].user_ministry_role_id is None
+    assignments = [
+        {key: item[key] for key in ("slot_id", "user_ministry_role_id", "revision")}
+        for item in proposed
+    ]
+    applied = await portal_http.put(path, json={"month": month, "assignments": assignments})
+    replay = await portal_http.put(path, json={"month": month, "assignments": assignments})
+
+    # Assert
+    assert applied.status_code == 200 and applied.json() == {"assigned": 3}
+    assert replay.status_code == 409
+    assert slots[0].confirmation_status == "confirmed"
+    assert slots[1].user_ministry_role_id == 2
+    assert slots[1].confirmation_status == "pending"
+    jobs = list(await portal_session.scalars(select(NotificationJobRecord)))
+    assert len([job for job in jobs if job.notification_type == "assignment"]) == 3
+
+
+async def test_recovery_link_resets_existing_account_and_revokes_old_sessions(
+    portal_http: AsyncClient,
+) -> None:
+    # Arrange
+    authenticate(portal_http, 2)
+    credentials = {"login": "member.person", "password": "old-example-password"}
+    configured = await portal_http.put("/api/v1/auth/credentials", json=credentials)
+    old_token = portal_http.cookies.get("access_token")
+    assert configured.status_code == 200 and old_token
+    path = "/api/v1/portal/ministries/1/members/2/password-reset"
+    denied = await portal_http.post(path)
+    authenticate(portal_http, 1)
+    link = await portal_http.post(path)
+    assert link.status_code == 200, link.text
+    code = parse_qs(urlsplit(link.json()["url"]).fragment)["reset"][0]
+    payload = {"code": code, "password": "new-example-password"}
+
+    # Act
+    portal_http.cookies.clear()
+    changed = await portal_http.post("/api/v1/auth/reset-password", json=payload)
+    profile = await portal_http.get("/api/v1/portal/me")
+    replay = await portal_http.post("/api/v1/auth/reset-password", json=payload)
+    stale = await portal_http.get(
+        "/api/v1/portal/me", headers={"Authorization": "Bearer " + old_token}
+    )
+    old_password = await portal_http.post("/api/v1/auth/login", json=credentials)
+    new_password = await portal_http.post(
+        "/api/v1/auth/login",
+        json={
+            **credentials,
+            "password": payload["password"],
+        },
+    )
+
+    # Assert
+    assert denied.status_code == 403
+    assert link.headers["Cache-Control"] == "no-store"
+    assert changed.status_code == 200 and profile.json()["id"] == 2
+    assert profile.json()["ministries"][0]["id"] == 1
+    assert replay.status_code == 400
+    assert stale.status_code == old_password.status_code == 401
+    assert new_password.status_code == 200
+
+
+async def test_profile_images_are_validated_and_visible_in_the_team(
+    portal_http: AsyncClient, portal_session: AsyncSession
+) -> None:
+    # Arrange
+    portal_session.add(UserRecord(id=3, name="Outside", surname="Member"))
+    await portal_session.commit()
+    authenticate(portal_http, 2)
+    with BytesIO() as data:
+        Image.new("RGB", (800, 600), "blue").save(data, format="PNG")
+        image = data.getvalue()
+    path = "/api/v1/portal/me/images/avatar"
+
+    # Act
+    invalid = await portal_http.put(path, files={"file": ("file.png", b"<svg></svg>", "image/png")})
+    saved = await portal_http.put(path, files={"file": ("avatar.png", image, "image/png")})
+    assert saved.status_code == 200, saved.text
+    url = saved.json()["avatar_url"]
+    authenticate(portal_http, 1)
+    members = await portal_http.get("/api/v1/portal/ministries/1/members")
+    shared = await portal_http.get(url)
+    authenticate(portal_http, 3)
+    blocked = await portal_http.get(url)
+    authenticate(portal_http, 2)
+    removed = await portal_http.delete(path)
+
+    # Assert
+    assert invalid.status_code == 422
+    assert next(item for item in members.json() if item["id"] == 2)["avatar_url"] == url
+    assert shared.status_code == 200 and shared.headers["Content-Type"] == "image/webp"
+    with Image.open(BytesIO(shared.content)) as exported:
+        assert exported.size == (480, 360)
+    assert blocked.status_code == 404
+    assert removed.status_code == 200 and removed.json()["avatar_url"] is None
 
 
 @pytest.mark.parametrize("access", ["admin", "coordinator"])
@@ -81,8 +287,7 @@ async def test_manager_deletes_only_selected_event_and_related_data(
     )
     await portal_session.commit()
     await portal_session.execute(text("PRAGMA foreign_keys=ON"))
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
     deleted_id = content_event.id
 
     # Act
@@ -107,8 +312,7 @@ async def test_member_can_open_event_but_cannot_delete_it(
     portal_session: AsyncSession, portal_http: AsyncClient, content_event: EventRecord
 ) -> None:
     # Arrange
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
 
     # Act
     details = await portal_http.get(f"/api/v1/portal/events/{content_event.id}")
@@ -143,18 +347,11 @@ async def test_replacement_retains_assignment_and_notifies_scoped_managers_once(
         [
             MinistryMembershipRecord(user_id=3, church_ministry_id=1, access_level="coordinator"),
             MinistryMembershipRecord(user_id=4, church_ministry_id=2, access_level="admin"),
-            ExternalAccountRecord(
-                user_id=1,
-                provider="telegram",
-                external_user_id="manager",
-                verified_at=datetime.now(UTC),
-            ),
             EventNotificationPreferenceRecord(event_id=content_event.id, user_id=1, enabled=False),
         ]
     )
     await portal_session.commit()
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
     listed = (await portal_http.get("/api/v1/portal/me/assignments")).json()
     payload = {"accept": False, "revision": listed[0]["revision"]}
 
@@ -168,7 +365,6 @@ async def test_replacement_retains_assignment_and_notifies_scoped_managers_once(
             )
         )
     )
-    delivered = await claim_notifications(portal_session)
 
     # Assert
     assert requested.status_code == repeated.status_code == 204
@@ -176,10 +372,11 @@ async def test_replacement_retains_assignment_and_notifies_scoped_managers_once(
     assert slot.confirmation_status == "replacement"
     assert {job.user_id for job in jobs} == {1, 3}
     assert len(jobs) == 2
-    assert len(delivered) == 1
-    assert "Member Two" in delivered[0].text
-    assert "Vocal" in delivered[0].text
-    assert "замен" in delivered[0].text
+    admin_job = next(job for job in jobs if job.user_id == 1)
+    assert await event_notification_enabled(portal_session, admin_job)
+    body = str(admin_job.payload["text"])
+    assert "Member Two" in body
+    assert "Vocal" in body
 
 
 async def test_event_notification_opt_out_suppresses_reminders_content_and_delivery(
@@ -187,11 +384,6 @@ async def test_event_notification_opt_out_suppresses_reminders_content_and_deliv
 ) -> None:
     # Arrange
     content_event.event_reminder_at = content_event.event_date - timedelta(days=1)
-    portal_session.add(
-        ExternalAccountRecord(
-            user_id=2, provider="telegram", external_user_id="member", verified_at=datetime.now(UTC)
-        )
-    )
     await queue_event_reminders(portal_session, content_event.id)
     job = NotificationJobRecord(
         event_id=content_event.id,
@@ -202,8 +394,7 @@ async def test_event_notification_opt_out_suppresses_reminders_content_and_deliv
     )
     portal_session.add(job)
     await portal_session.commit()
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
     default = await portal_http.get(f"/api/v1/portal/events/{content_event.id}/notifications")
 
     # Act
@@ -214,7 +405,6 @@ async def test_event_notification_opt_out_suppresses_reminders_content_and_deliv
         f"/api/v1/portal/events/{content_event.id}/content",
         json={"revision": 0, "songs_text": "New song", "clothing_text": "Blue"},
     )
-    claimed = await claim_notifications(portal_session)
     recipients = await event_recipients(portal_session, content_event.id)
 
     # Assert
@@ -222,7 +412,6 @@ async def test_event_notification_opt_out_suppresses_reminders_content_and_deliv
     assert saved.status_code == content.status_code == 204
     assert recipients == set()
     assert not await event_notification_enabled(portal_session, job)
-    assert claimed == []
     assert (
         await portal_session.scalar(
             select(func.count())
@@ -250,8 +439,7 @@ async def test_unassigned_member_can_subscribe_to_event_and_receive_updates(
     # Arrange
     content_event.event_reminder_at = content_event.event_date - timedelta(days=1)
     await portal_session.commit()
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
     default = await portal_http.get(f"/api/v1/portal/events/{content_event.id}/notifications")
 
     # Act
@@ -286,8 +474,7 @@ async def test_member_sees_events_without_personal_assignments(
     )
     portal_session.add(unassigned)
     await portal_session.commit()
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
 
     # Act
     response = await portal_http.get(
@@ -316,8 +503,7 @@ async def test_worship_event_starts_with_nine_default_unassigned_slots(
         if code != "lead_vocal"
     )
     await portal_session.commit()
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
 
     # Act
     templates = await portal_http.get("/api/v1/portal/ministries/1/templates")
@@ -369,8 +555,7 @@ async def test_assigned_lead_saves_content_and_notifies_once_per_recipient(
     content_event: EventRecord,
 ) -> None:
     # Arrange
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
     payload = {
         "revision": 0,
         "songs_text": "1. Песня\n2. Другая песня",
@@ -406,8 +591,7 @@ async def test_admin_without_assigned_lead_cannot_edit_event_content(
     content_event: EventRecord,
 ) -> None:
     # Arrange
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
 
     # Act
     response = await portal_http.put(
@@ -427,8 +611,7 @@ async def test_event_content_rejects_stale_revision(
     content_event: EventRecord,
 ) -> None:
     # Arrange
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
     content_event.content_revision = 1
     content_event.songs_text = "Already updated"
     await portal_session.commit()
@@ -450,8 +633,7 @@ async def test_restricting_role_rejects_existing_incompatible_assignments(
     content_event: EventRecord,
 ) -> None:
     # Arrange
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
 
     # Act
     response = await portal_http.put(
@@ -484,8 +666,7 @@ async def test_restricted_participant_cannot_be_assigned_to_other_event_kind(
     )
     portal_session.add(event)
     await portal_session.commit()
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
 
     # Act
     response = await portal_http.post(
@@ -512,8 +693,7 @@ async def test_member_cannot_change_event_kind_restrictions(
     portal_http: AsyncClient,
 ) -> None:
     # Arrange
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
 
     # Act
     response = await portal_http.put(
@@ -535,8 +715,7 @@ async def test_back_vocalist_cannot_edit_content_even_when_assigned(
     assert role is not None
     role.code = "back_vocal"
     await portal_session.commit()
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
 
     # Act
     permission = await portal_http.get(
@@ -563,8 +742,7 @@ async def test_manager_saves_allowed_event_kinds_per_role(
     assert membership is not None
     membership.access_level = access
     await portal_session.commit()
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
 
     # Act
     response = await portal_http.put(
@@ -589,8 +767,7 @@ async def test_changing_event_kind_respects_assigned_roles(
     assert role is not None
     role.allowed_event_kinds = ["sunday"]
     await portal_session.commit()
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
 
     # Act
     response = await portal_http.put(
@@ -611,8 +788,7 @@ async def test_manager_adds_role_to_self_idempotently(
     assert membership is not None
     membership.access_level = access
     await portal_session.commit()
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
 
     # Act
     first = await portal_http.post(
@@ -643,8 +819,7 @@ async def test_member_cannot_assign_self_a_role(
     portal_http: AsyncClient, portal_session: AsyncSession
 ) -> None:
     # Arrange
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
 
     # Act
     response = await portal_http.post(
@@ -700,65 +875,48 @@ async def portal_session() -> AsyncIterator[AsyncSession]:
     await engine.dispose()
 
 
-@pytest.fixture
-def proposal() -> ScheduleProposal:
-    return ScheduleProposal(
-        reply="Prepared",
-        warnings=[],
-        events=[
-            PlannedEvent(
-                existing_event_id=None,
-                event_name="Service",
-                starts_at=datetime(2026, 11, 1, 10, tzinfo=UTC),
-                additional_info=None,
-                assignments=[PlannedAssignment(ministry_role_id=1, user_ministry_role_id=1)],
-            )
-        ],
-    )
-
-
-@pytest.fixture
-def member_context() -> list[dict[str, Any]]:
-    return [{"id": 2, "roles": [{"id": 1, "user_ministry_role_id": 1}]}]
-
-
-async def test_login_code_can_be_exchanged_only_once(portal_session: AsyncSession) -> None:
+async def test_church_admin_creates_team_and_can_manage_it(
+    portal_http: AsyncClient, portal_session: AsyncSession
+) -> None:
     # Arrange
-    repository = SqlPortalRepository(portal_session)
-    ticket = await repository.issue_login(1)
-
-    # Act
-    first = await repository.exchange_login(ticket.code)
-    replay = await repository.exchange_login(ticket.code)
-
-    # Assert
-    assert first == 1
-    assert replay is None
-
-
-async def test_expired_login_code_is_rejected(portal_session: AsyncSession) -> None:
-    # Arrange
-    repository = SqlPortalRepository(portal_session)
-    ticket = await repository.issue_login(1)
-    record = await portal_session.scalar(select(LoginCodeRecord))
-    assert record is not None
-    record.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    membership = await portal_session.get(ChurchMembershipRecord, 1)
+    assert membership is not None
+    membership.access_level = "admin"
     await portal_session.commit()
+    authenticate(portal_http, 1)
+    url = "/api/v1/portal/churches/1/teams"
 
     # Act
-    user_id = await repository.exchange_login(ticket.code)
+    response = await portal_http.post(url, json={"name": " Молитва на собраниях "})
+    duplicate = await portal_http.post(url, json={"name": "МОЛИТВА НА СОБРАНИЯХ"})
+    profile = await portal_http.get("/api/v1/portal/me")
+    directory = await portal_http.get("/api/v1/portal/directory")
 
     # Assert
-    assert user_id is None
+    assert response.status_code == 201, response.text
+    assert duplicate.status_code == 409
+    team_id = response.json()["id"]
+    team = next(item for item in profile.json()["ministries"] if item["id"] == team_id)
+    assert team["name"] == "Молитва на собраниях"
+    assert "manage_members" in team["permissions"]
+    church = directory.json()[0]
+    assert church["can_create_team"] is True
+    assert any(item["id"] == team_id for item in church["teams"])
 
 
-async def test_member_cannot_generate_schedule(portal_session: AsyncSession) -> None:
+async def test_team_admin_cannot_create_team_without_church_access(
+    portal_http: AsyncClient, portal_session: AsyncSession
+) -> None:
     # Arrange
-    repository = SqlPortalRepository(portal_session)
+    authenticate(portal_http, 1)
 
-    # Act / Assert
-    with pytest.raises(AccessDeniedError):
-        await repository.require_permission(2, 1, "use_assistant")
+    # Act
+    response = await portal_http.post("/api/v1/portal/churches/1/teams", json={"name": "Молитва"})
+    directory = await portal_http.get("/api/v1/portal/directory")
+
+    # Assert
+    assert response.status_code == 403
+    assert directory.json()[0]["can_create_team"] is False
 
 
 async def test_admin_profile_has_scoped_permissions(portal_session: AsyncSession) -> None:
@@ -774,155 +932,11 @@ async def test_admin_profile_has_scoped_permissions(portal_session: AsyncSession
     assert members[1].roles[0].user_ministry_role_id == 1
 
 
-async def test_apply_creates_assignments_and_notifications(
-    portal_session: AsyncSession, proposal: ScheduleProposal
-) -> None:
-    # Arrange
-    repository = SqlPlanningRepository(portal_session)
-    record = await repository.create(1, 1, "2026-11")
-    record.proposal = proposal.model_dump(mode="json")
-    record.revision = 1
-    await portal_session.commit()
-
-    # Act
-    ids = await repository.apply(record, 1)
-
-    # Assert
-    assert len(ids) == 1
-    assert record.applied_at is not None
-    assert await portal_session.scalar(select(func.count()).select_from(NotificationJobRecord)) == 1
-
-
-@pytest.mark.parametrize("event_state", ["new", "empty", "occupied"])
-async def test_assistant_fills_two_back_vocal_slots(
-    portal_session: AsyncSession,
-    portal_http: AsyncClient,
-    proposal: ScheduleProposal,
-    monkeypatch: pytest.MonkeyPatch,
-    event_state: str,
-) -> None:
-    # Arrange
-    role = await portal_session.get(MinistryRoleRecord, 1)
-    assert role is not None
-    role.code = "back_vocal"
-    role.name = "Бэк-вокал"
-    portal_session.add(
-        MinistryRoleRecord(id=2, church_ministry_id=1, name="Скрипка", code="violin")
-    )
-    portal_session.add(
-        UserMinistryRoleRecord(
-            id=2, church_membership_id=1, ministry_membership_id=1, ministry_role_id=1
-        )
-    )
-    planned = proposal.events[0]
-    planned.assignments.append(PlannedAssignment(ministry_role_id=1, user_ministry_role_id=2))
-    planned.extra_role_ids.append(2)
-    if event_state != "new":
-        event = EventRecord(
-            church_id=1,
-            church_ministry_id=1,
-            event_name=planned.event_name,
-            event_date=planned.starts_at,
-        )
-        portal_session.add(event)
-        await portal_session.flush()
-        planned.existing_event_id = event.id
-        if event_state == "occupied":
-            portal_session.add(
-                EventRoleSlotRecord(
-                    event_id=event.id,
-                    ministry_role_id=1,
-                    slot_number=1,
-                    user_ministry_role_id=2,
-                    confirmation_status="confirmed",
-                )
-            )
-    await portal_session.commit()
-    record = await SqlPlanningRepository(portal_session).create(1, 1, "2026-11")
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
-
-    async def generate(*args: object) -> ScheduleProposal:
-        return proposal
-
-    monkeypatch.setattr("worship_bot.api.routers.planning.generate_proposal", generate)
-    url = f"/api/v1/portal/assistant/sessions/{record.id}"
-
-    # Act
-    draft = await portal_http.post(f"{url}/messages", json={"message": "Два бэк-вокала"})
-    assert draft.status_code == 200, draft.text
-    assert draft.json()["proposal"]["events"][0]["extra_role_ids"] == [2]
-    assert await portal_session.scalar(select(func.count()).select_from(EventRoleSlotRecord)) == (
-        1 if event_state == "occupied" else 0
-    )
-    applied = await portal_http.post(f"{url}/apply", json={"revision": draft.json()["revision"]})
-
-    # Assert
-    assert applied.status_code == 200, applied.text
-    slots = list(
-        await portal_session.scalars(
-            select(EventRoleSlotRecord)
-            .where(EventRoleSlotRecord.event_id == applied.json()["event_ids"][0])
-            .order_by(EventRoleSlotRecord.ministry_role_id, EventRoleSlotRecord.slot_number)
-        )
-    )
-    assert [(slot.slot_number, slot.user_ministry_role_id) for slot in slots[:2]] == (
-        [(1, 2), (2, 1)] if event_state == "occupied" else [(1, 1), (2, 2)]
-    )
-    assert len(slots) == 3
-    assert slots[2].ministry_role_id == 2 and slots[2].user_ministry_role_id is None
-    assert slots[0].confirmation_status == ("confirmed" if event_state == "occupied" else "pending")
-
-
-async def test_invalid_proposal_does_not_write_events(
-    portal_session: AsyncSession, proposal: ScheduleProposal
-) -> None:
-    # Arrange
-    repository = SqlPlanningRepository(portal_session)
-    record = await repository.create(1, 1, "2026-11")
-    proposal.events[0].assignments[0].user_ministry_role_id = 999
-    record.proposal = proposal.model_dump(mode="json")
-    record.revision = 1
-    await portal_session.commit()
-
-    # Act / Assert
-    with pytest.raises(ValueError, match="не имеет"):
-        await repository.apply(record, 1)
-
-    # Assert
-    assert await portal_session.scalar(select(func.count()).select_from(EventRecord)) == 0
-
-
-async def test_stale_proposal_revision_is_rejected(
-    portal_session: AsyncSession, proposal: ScheduleProposal
-) -> None:
-    # Arrange
-    repository = SqlPlanningRepository(portal_session)
-    record = await repository.create(1, 1, "2026-11")
-    record.proposal = proposal.model_dump(mode="json")
-    record.revision = 2
-    await portal_session.commit()
-
-    # Act / Assert
-    with pytest.raises(ValueError, match="изменился"):
-        await repository.apply(record, 1)
-
-
-@pytest.mark.parametrize("month", ["2026-10", "2026-12"])
-def test_proposal_cannot_write_outside_target_month(
-    proposal: ScheduleProposal, member_context: list[dict[str, Any]], month: str
-) -> None:
-    # Act / Assert
-    with pytest.raises(ValueError, match="выбранному месяцу"):
-        validate_proposal(proposal, month, member_context, [])
-
-
 @pytest.fixture
 async def portal_http(portal_session: AsyncSession) -> AsyncIterator[AsyncClient]:
     previous = dict(app.dependency_overrides)
     settings = Settings(
         jwt_secret=SecretStr("test-secret-with-at-least-32-characters"),
-        bot_service_token=SecretStr("unit-only-bot-service-token"),
     )
 
     async def session_override() -> AsyncIterator[AsyncSession]:
@@ -938,23 +952,6 @@ async def portal_http(portal_session: AsyncSession) -> AsyncIterator[AsyncClient
         app.dependency_overrides.update(previous)
 
 
-async def test_web_login_sets_http_only_cookie(
-    portal_http: AsyncClient, portal_session: AsyncSession
-) -> None:
-    # Arrange
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-
-    # Act
-    response = await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
-    profile = await portal_http.get("/api/v1/portal/me")
-
-    # Assert
-    assert response.status_code == 200
-    assert "HttpOnly" in response.headers["set-cookie"]
-    assert "SameSite=strict" in response.headers["set-cookie"]
-    assert profile.json()["id"] == 1
-
-
 async def test_member_cannot_access_another_ministry(portal_http: AsyncClient) -> None:
     # Arrange
     token = create_access_token(
@@ -968,64 +965,6 @@ async def test_member_cannot_access_another_ministry(portal_http: AsyncClient) -
 
     # Assert
     assert response.status_code == 403
-
-
-async def test_member_cannot_call_assistant_directly(portal_http: AsyncClient) -> None:
-    # Arrange
-    token = create_access_token(
-        2, Settings(jwt_secret=SecretStr("test-secret-with-at-least-32-characters"))
-    )
-
-    # Act
-    response = await portal_http.post(
-        "/api/v1/portal/assistant/sessions",
-        json={"ministry_id": 1, "month": "2026-11"},
-        headers={"Authorization": "Bearer " + token},
-    )
-
-    # Assert
-    assert response.status_code == 403
-
-
-async def test_notification_claim_and_acknowledgement(portal_session: AsyncSession) -> None:
-    # Arrange
-    event = EventRecord(
-        event_name="Service",
-        event_date=datetime.now(UTC) + timedelta(days=2),
-        church_id=1,
-        church_ministry_id=1,
-    )
-    portal_session.add(event)
-    await portal_session.flush()
-    portal_session.add(
-        ExternalAccountRecord(
-            user_id=2, provider="telegram", external_user_id="42", verified_at=datetime.now(UTC)
-        )
-    )
-    job = NotificationJobRecord(
-        event_id=event.id,
-        user_id=2,
-        notification_type="assignment",
-        scheduled_at=datetime.now(UTC) - timedelta(seconds=1),
-        payload={"text": "Назначение"},
-        deduplication_key="test-assignment",
-    )
-    portal_session.add(job)
-    await portal_session.commit()
-
-    # Act
-    claimed = await claim_notifications(portal_session)
-    await notification_result(
-        job.id,
-        NotificationResult(claim_token=claimed[0].claim_token, delivered=True),
-        portal_session,
-    )
-
-    # Assert
-    assert claimed[0].external_user_id == "42"
-    assert job.status == "sent"
-    assert job.attempts == 1
-    assert job.claim_token is None
 
 
 async def test_reminder_queue_has_day_and_two_hour_jobs(portal_session: AsyncSession) -> None:
@@ -1084,18 +1023,6 @@ async def test_calendar_preserves_rehearsal_settings(portal_session: AsyncSessio
     # Assert
     assert items[0].event.rehearsal_at == event.rehearsal_at
     assert items[0].event.event_reminder_at == event.event_reminder_at
-
-
-async def test_applied_draft_cannot_be_reused(portal_session: AsyncSession) -> None:
-    # Arrange
-    repository = SqlPlanningRepository(portal_session)
-    record = await repository.create(1, 1, "2026-11")
-    record.applied_at = datetime.now(UTC)
-    await portal_session.commit()
-
-    # Act / Assert
-    with pytest.raises(ValueError, match="уже применён"):
-        await repository.get(record.id, 1)
 
 
 async def test_ministry_admin_can_promote_member(portal_session: AsyncSession) -> None:
@@ -1179,8 +1106,7 @@ async def test_accounts_cannot_be_created_without_self_registration(
     portal_http: AsyncClient, portal_session: AsyncSession
 ) -> None:
     # Arrange
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
 
     # Act
     response = await portal_http.post(
@@ -1291,6 +1217,84 @@ async def test_web_push_worker_retries_without_duplicating_success(
     assert sender.call_count == 2
 
 
+async def test_birthday_push_reaches_shared_ministries_once(
+    portal_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Arrange
+    from contextlib import asynccontextmanager
+    from unittest.mock import Mock
+
+    import worship_bot.push_worker as worker
+    from worship_bot.infrastructure.models.web_push import PushSubscriptionRecord
+
+    now = datetime(2026, 12, 12, 5, tzinfo=UTC)
+    celebrant = await portal_session.get(UserRecord, 1)
+    assert celebrant is not None
+    celebrant.birthday_date = now.date().replace(year=1994)
+    portal_session.add_all(
+        [
+            MinistryTypeRecord(id=2, code="prayer", name="Prayer"),
+            UserRecord(id=3, name="Other", surname="Member", church_id=1),
+        ]
+    )
+    await portal_session.flush()
+    portal_session.add(ChurchMinistryRecord(id=2, church_id=1, ministry_type_id=2))
+    await portal_session.flush()
+    portal_session.add_all(
+        [
+            MinistryMembershipRecord(user_id=1, church_ministry_id=2),
+            MinistryMembershipRecord(user_id=2, church_ministry_id=2),
+        ]
+    )
+    for user_id in (1, 2, 3):
+        portal_session.add(
+            PushSubscriptionRecord(
+                user_id=user_id,
+                endpoint=f"https://fcm.googleapis.com/fcm/send/{user_id}",
+                p256dh="a" * 87,
+                auth="b" * 22,
+                created_at=now - timedelta(days=1),
+            )
+        )
+    await portal_session.commit()
+
+    @asynccontextmanager
+    async def sessions() -> AsyncIterator[AsyncSession]:
+        yield portal_session
+
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now - timedelta(minutes=1)
+    sender = Mock(return_value="sent")
+    monkeypatch.setattr(worker, "datetime", clock)
+    monkeypatch.setattr(worker, "session_factory", sessions)
+    monkeypatch.setattr(worker, "send_push", sender)
+    monkeypatch.setattr(
+        worker,
+        "get_settings",
+        lambda: Settings(vapid_private_key=SecretStr("fake"), vapid_public_key="fake"),
+    )
+
+    # Act
+    await worker.deliver_pending()
+
+    # Assert
+    sender.assert_not_called()
+
+    # Act
+    clock.now.return_value = now
+    await worker.deliver_pending()
+    await worker.deliver_pending()
+
+    # Assert
+    messages = {call.args[0].rsplit("/", 1)[-1]: call.args[3] for call in sender.call_args_list}
+    assert sender.call_count == 2 and messages.keys() == {"1", "2"}
+    assert messages["1"]["title"] == "С днём рождения!"
+    assert "Admin One" in messages["2"]["body"]
+    assert "1994" not in messages["2"]["body"] and "1994" not in messages["1"]["body"]
+    jobs = list(await portal_session.scalars(select(NotificationJobRecord)))
+    assert len(jobs) == 2 and all(job.event_id is None for job in jobs)
+
+
 async def test_templates_are_scoped_and_admin_managed(portal_session: AsyncSession) -> None:
     # Arrange
     from fastapi import HTTPException
@@ -1314,7 +1318,7 @@ async def test_templates_are_scoped_and_admin_managed(portal_session: AsyncSessi
     templates = await list_templates(1, 2, portal_session)
 
     # Assert
-    assert len(templates) == 5
+    assert len(templates) == 1
     assert saved.name == "Evening"
     assert templates[-1].additional_info == "Song one\n\nSong two 🎵"
     assert templates[-1].role_slots[0].user_ministry_role_id == 1
@@ -1392,6 +1396,150 @@ def test_event_rejects_rehearsal_after_start() -> None:
         )
 
 
+def event_edit_payload(event: EventRecord) -> dict[str, object]:
+    return {
+        "revision": as_utc(event.updated_at).isoformat(),
+        "event_name": event.event_name,
+        "event_kind": event.event_kind,
+        "starts_at": as_utc(event.event_date).isoformat(),
+        "rehearsal_at": as_utc(event.rehearsal_at).isoformat() if event.rehearsal_at else None,
+        "additional_info": event.additional_info,
+        "remind_event": event.event_reminder_at is not None,
+        "remind_rehearsal": event.rehearsal_reminder_at is not None,
+    }
+
+
+async def test_edit_event_preserves_assignment_and_updates_reminders(
+    portal_http: AsyncClient, portal_session: AsyncSession, content_event: EventRecord
+) -> None:
+    # Arrange
+    content_event.songs_text = "Список песен"
+    content_event.clothing_text = "Белый верх"
+    content_event.content_revision = 3
+    content_event.additional_info = "Старая заметка"
+    content_event.rehearsal_at = content_event.event_date - timedelta(hours=1)
+    content_event.event_reminder_at = content_event.event_date - timedelta(hours=6)
+    content_event.rehearsal_reminder_at = content_event.rehearsal_at - timedelta(days=1)
+    slot = await portal_session.scalar(
+        select(EventRoleSlotRecord).where(EventRoleSlotRecord.event_id == content_event.id)
+    )
+    assert slot is not None
+    slot.confirmation_status = "confirmed"
+    await queue_event_reminders(portal_session, content_event.id)
+    await portal_session.commit()
+    authenticate(portal_http, 1)
+    path = f"/api/v1/portal/events/{content_event.id}"
+    before = (await portal_http.get(path)).json()
+    new_start = content_event.event_date + timedelta(days=8)
+    new_rehearsal = new_start - timedelta(hours=2)
+    payload = event_edit_payload(content_event) | {
+        "revision": before["revision"],
+        "event_name": "Встреча команды",
+        "event_kind": "other",
+        "starts_at": new_start.isoformat(),
+        "rehearsal_at": new_rehearsal.isoformat(),
+        "additional_info": "Новая заметка\nВторая строка",
+    }
+
+    # Act
+    response = await portal_http.put(path, json=payload)
+    jobs = list(await portal_session.scalars(select(NotificationJobRecord)))
+
+    # Assert
+    assert response.status_code == 200
+    updated = response.json()
+    assert updated["event_id"] == before["event_id"]
+    assert updated["revision"] != before["revision"]
+    assert updated["event_name"] == "Встреча команды"
+    assert updated["event_kind"] == "other"
+    assert updated["additional_info"] == "Новая заметка\nВторая строка"
+    assert updated["role_slots"] == before["role_slots"]
+    assert updated["songs_text"] == before["songs_text"]
+    assert updated["clothing_text"] == before["clothing_text"]
+    assert updated["content_revision"] == before["content_revision"]
+    assert datetime.fromisoformat(updated["starts_at"]) == as_utc(new_start)
+    assert datetime.fromisoformat(updated["rehearsal_at"]) == as_utc(new_rehearsal)
+    assert {job.notification_type: as_utc(job.scheduled_at) for job in jobs} == {
+        "event": as_utc(new_start) - timedelta(hours=6),
+        "event_2h": as_utc(new_start) - timedelta(hours=2),
+        "rehearsal": as_utc(new_rehearsal) - timedelta(days=1),
+        "rehearsal_2h": as_utc(new_rehearsal) - timedelta(hours=2),
+    }
+
+
+@pytest.mark.parametrize(
+    ("actor_id", "changes", "status"),
+    [
+        (2, {"additional_info": "Новая заметка"}, 403),
+        (1, {"event_kind": "praise"}, 422),
+        (1, {"starts_at": "2000-01-01T10:00:00+04:00"}, 422),
+    ],
+)
+async def test_event_edit_validates_permissions_kind_and_date(
+    portal_http: AsyncClient,
+    portal_session: AsyncSession,
+    content_event: EventRecord,
+    actor_id: int,
+    changes: dict[str, str],
+    status: int,
+) -> None:
+    # Arrange
+    role = await portal_session.get(UserMinistryRoleRecord, 1)
+    assert role is not None
+    role.allowed_event_kinds = ["sunday"]
+    await portal_session.commit()
+    authenticate(portal_http, actor_id)
+    path = f"/api/v1/portal/events/{content_event.id}"
+    payload = event_edit_payload(content_event) | {"event_name": "Новое название"} | changes
+
+    # Act
+    response = await portal_http.put(path, json=payload)
+
+    # Assert
+    assert response.status_code == status
+    assert content_event.event_name == "Воскресное собрание"
+    assert content_event.additional_info is None
+
+
+async def test_event_edit_rejects_stale_revision(
+    portal_http: AsyncClient, content_event: EventRecord
+) -> None:
+    # Arrange
+    authenticate(portal_http, 1)
+    path = f"/api/v1/portal/events/{content_event.id}"
+    original = event_edit_payload(content_event)
+    edited = await portal_http.put(path, json=original | {"additional_info": "Новая заметка"})
+    assert edited.status_code == 200
+
+    # Act
+    response = await portal_http.put(path, json=original | {"additional_info": "Старая правка"})
+
+    # Assert
+    assert response.status_code == 409
+    assert content_event.additional_info == "Новая заметка"
+
+
+async def test_edit_can_clear_note_on_past_event(
+    portal_http: AsyncClient, portal_session: AsyncSession, content_event: EventRecord
+) -> None:
+    # Arrange
+    starts_at = datetime.now(UTC) - timedelta(days=2)
+    content_event.event_date = starts_at
+    content_event.additional_info = "Заметка в прошлом событии"
+    await portal_session.commit()
+    authenticate(portal_http, 1)
+    path = f"/api/v1/portal/events/{content_event.id}"
+    payload = event_edit_payload(content_event) | {"additional_info": ""}
+
+    # Act
+    response = await portal_http.put(path, json=payload)
+
+    # Assert
+    assert response.status_code == 200
+    assert response.json()["additional_info"] is None
+    assert datetime.fromisoformat(response.json()["starts_at"]) == starts_at
+
+
 async def test_password_login_preserves_existing_identity(
     portal_http: AsyncClient,
     portal_session: AsyncSession,
@@ -1401,8 +1549,7 @@ async def test_password_login_preserves_existing_identity(
     from worship_bot.infrastructure.passwords import verify_password
 
     payload = {"login": "Admin.Person", "password": "a-long-local-password-42"}
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
 
     # Act
     configured = await portal_http.put("/api/v1/auth/credentials", json=payload)
@@ -1435,8 +1582,7 @@ async def test_credentials_require_login_and_current_password(
 
     # Act
     anonymous = await portal_http.put("/api/v1/auth/credentials", json=payload)
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
     await portal_http.put("/api/v1/auth/credentials", json=payload)
     change = await portal_http.put(
         "/api/v1/auth/credentials", json={**payload, "password": "a-new-local-password-43"}
@@ -1454,8 +1600,7 @@ async def test_password_login_throttles_repeated_failures(
     # Arrange
     from worship_bot.infrastructure.models import WebCredentialRecord
 
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
     payload = {"login": "admin.person", "password": "a-long-local-password-42"}
     await portal_http.put("/api/v1/auth/credentials", json=payload)
     await portal_http.post("/api/v1/auth/logout")
@@ -1491,11 +1636,9 @@ async def test_login_is_unique_between_accounts(
 ) -> None:
     # Arrange
     payload = {"login": "same-login", "password": "a-long-local-password-42"}
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
     await portal_http.put("/api/v1/auth/credentials", json=payload)
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
 
     # Act
     duplicate = await portal_http.put("/api/v1/auth/credentials", json=payload)
@@ -1572,8 +1715,7 @@ async def test_membership_requires_admin_approval(
     )
     hidden = await portal_http.get("/api/v1/portal/ministries/1/members")
     listed = (await portal_http.get("/api/v1/portal/directory")).json()
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
     requests = (await portal_http.get("/api/v1/portal/ministries/1/applications")).json()
     decided = await portal_http.put(
         f"/api/v1/portal/ministries/1/applications/{requests[0]['id']}",
@@ -1600,8 +1742,7 @@ async def test_application_rejects_foreign_roles(
     portal_http: AsyncClient, portal_session: AsyncSession
 ) -> None:
     # Arrange
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
 
     # Act
     response = await portal_http.post(
@@ -1614,86 +1755,17 @@ async def test_application_rejects_foreign_roles(
     assert cross_scope.status_code == 403
 
 
-async def test_telegram_link_is_one_use_and_preserves_account(
-    portal_http: AsyncClient,
-    portal_session: AsyncSession,
-) -> None:
-    # Arrange
-    from urllib.parse import parse_qs, urlsplit
-
-    from worship_bot.infrastructure.models import AccountLinkRecord
-
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
-    issued = (await portal_http.post("/api/v1/portal/me/telegram-link")).json()
-    code = parse_qs(urlsplit(issued["url"]).query)["start"][0].removeprefix("link_")
-    payload = {
-        "provider": "telegram",
-        "external_user_id": "555",
-        "username": "person",
-        "code": code,
-    }
-    headers = {"Authorization": "Bearer unit-only-bot-service-token"}
-
-    # Act
-    linked = await portal_http.post("/api/v1/internal/bot/link", json=payload, headers=headers)
-    replay = await portal_http.post("/api/v1/internal/bot/link", json=payload, headers=headers)
-    state = (await portal_http.get("/api/v1/portal/me/accounts")).json()
-    owner = await SqlPortalRepository(portal_session).external_user("telegram", "555")
-    record = await portal_session.scalar(select(AccountLinkRecord))
-
-    # Assert
-    assert linked.status_code == 200 and "#code=" in linked.json()["url"]
-    assert replay.status_code == 409
-    assert state["telegram_linked"] is True
-    assert owner == 1
-    assert record is not None and code != record.code_hash and record.used_at is not None
-    assert await portal_session.scalar(select(func.count()).select_from(UserRecord)) == 2
-
-
-async def test_link_cannot_take_another_users_telegram(
-    portal_http: AsyncClient,
-    portal_session: AsyncSession,
-) -> None:
-    # Arrange
-    from urllib.parse import parse_qs, urlsplit
-
-    portal_session.add(
-        ExternalAccountRecord(
-            user_id=2, provider="telegram", external_user_id="555", verified_at=datetime.now(UTC)
-        )
-    )
-    await portal_session.commit()
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
-    issued = (await portal_http.post("/api/v1/portal/me/telegram-link")).json()
-    code = parse_qs(urlsplit(issued["url"]).query)["start"][0].removeprefix("link_")
-
-    # Act
-    result = await portal_http.post(
-        "/api/v1/internal/bot/link",
-        json={"provider": "telegram", "external_user_id": "555", "code": code},
-        headers={"Authorization": "Bearer unit-only-bot-service-token"},
-    )
-
-    # Assert
-    assert result.status_code == 409
-    assert await SqlPortalRepository(portal_session).external_user("telegram", "555") == 2
-
-
 async def test_admin_can_extend_roles_but_member_cannot(
     portal_http: AsyncClient, portal_session: AsyncSession
 ) -> None:
     # Arrange
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
 
     # Act
     created = await portal_http.post("/api/v1/portal/ministries/1/roles", json={"name": "Танцы"})
     duplicate = await portal_http.post("/api/v1/portal/ministries/1/roles", json={"name": "Танцы"})
     catalog = await portal_http.get("/api/v1/portal/ministries/1/roles")
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
     forbidden = await portal_http.post("/api/v1/portal/ministries/1/roles", json={"name": "Свет"})
 
     # Assert
@@ -1701,49 +1773,6 @@ async def test_admin_can_extend_roles_but_member_cannot(
     assert duplicate.status_code == 409
     assert any(role["name"] == "Танцы" for role in catalog.json())
     assert forbidden.status_code == 403
-
-
-async def test_bot_application_uses_linked_account_and_validates_roles(
-    portal_http: AsyncClient, portal_session: AsyncSession
-) -> None:
-    # Arrange
-    user = UserRecord(name="Applicant", surname="New", church_id=None)
-    portal_session.add(user)
-    await portal_session.flush()
-    user_id = user.id
-    portal_session.add(
-        ExternalAccountRecord(
-            user_id=user_id,
-            provider="telegram",
-            external_user_id="777",
-            verified_at=datetime.now(UTC),
-        )
-    )
-    await portal_session.commit()
-    headers = {"Authorization": "Bearer unit-only-bot-service-token"}
-    payload = {"provider": "telegram", "external_user_id": "777", "church_ministry_id": 1}
-
-    # Act
-    invalid = await portal_http.post(
-        "/api/v1/internal/bot/applications", headers=headers, json={**payload, "role_ids": [999]}
-    )
-    valid = await portal_http.post(
-        "/api/v1/internal/bot/applications",
-        headers=headers,
-        json={**payload, "role_ids": [1], "user_id": 1},
-    )
-    from worship_bot.infrastructure.models import MembershipRequestRecord
-
-    request = await portal_session.scalar(select(MembershipRequestRecord))
-    membership = await portal_session.scalar(
-        select(MinistryMembershipRecord).where(MinistryMembershipRecord.user_id == user_id)
-    )
-
-    # Assert
-    assert invalid.status_code == 422
-    assert valid.status_code == 204
-    assert request is not None and request.user_id == user_id and request.role_ids == [1]
-    assert membership is None
 
 
 async def test_admin_adds_first_event_participant_and_notification(
@@ -1759,8 +1788,7 @@ async def test_admin_adds_first_event_participant_and_notification(
     portal_session.add(event)
     await portal_session.commit()
     event_id = event.id
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
 
     # Act
     created = await portal_http.post(
@@ -1802,16 +1830,14 @@ async def test_participant_assignment_rejects_unauthorized_and_foreign_roles(
     portal_session.add(event)
     await portal_session.commit()
     event_id = event.id
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
 
     # Act
     denied = await portal_http.post(
         f"/api/v1/portal/events/{event_id}/role-slots",
         json={"ministry_role_id": 1, "user_ministry_role_id": 1},
     )
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
     invalid = await portal_http.post(
         f"/api/v1/portal/events/{event_id}/role-slots",
         json={"ministry_role_id": 999, "user_ministry_role_id": 1},
@@ -1828,7 +1854,7 @@ async def test_participant_assignment_rejects_unauthorized_and_foreign_roles(
     assert count == 0
 
 
-async def test_assignments_confirm_in_telegram_and_request_replacement_on_website(
+async def test_assignment_confirmation_and_replacement_use_the_current_revision(
     portal_http: AsyncClient, portal_session: AsyncSession
 ) -> None:
     # Arrange
@@ -1844,31 +1870,20 @@ async def test_assignments_confirm_in_telegram_and_request_replacement_on_websit
     portal_session.add_all(
         [
             slot,
-            ExternalAccountRecord(
-                user_id=2, provider="telegram", external_user_id="42", verified_at=datetime.now(UTC)
-            ),
         ]
     )
     await portal_session.commit()
     slot_id = slot.id
-    ticket = await SqlPortalRepository(portal_session).issue_login(2)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 2)
 
     # Act
     listed = (await portal_http.get("/api/v1/portal/me/assignments")).json()
     stale = await portal_http.put(
         f"/api/v1/portal/me/assignments/{slot_id}", json={"accept": True, "revision": "0" * 20}
     )
-    accepted = await portal_http.post(
-        "/api/v1/internal/bot/assignments/respond",
-        headers={"Authorization": "Bearer unit-only-bot-service-token"},
-        json={
-            "provider": "telegram",
-            "external_user_id": "42",
-            "slot_id": slot_id,
-            "accept": True,
-            "revision": listed[0]["revision"],
-        },
+    accepted = await portal_http.put(
+        f"/api/v1/portal/me/assignments/{slot_id}",
+        json={"accept": True, "revision": listed[0]["revision"]},
     )
     updated = (await portal_http.get("/api/v1/portal/me/assignments")).json()
     declined = await portal_http.put(
@@ -1904,8 +1919,7 @@ async def test_my_events_cannot_respond_for_another_person(
     await portal_session.commit()
     slot_id = slot.id
     revision = assignment_revision(slot.updated_at)
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
+    authenticate(portal_http, 1)
 
     # Act
     listed = await portal_http.get("/api/v1/portal/me/assignments")
@@ -1917,72 +1931,3 @@ async def test_my_events_cannot_respond_for_another_person(
     assert listed.json() == []
     assert response.status_code == 404
     assert slot.confirmation_status == "pending"
-
-
-async def test_assignment_notification_contains_response_buttons_and_local_date(
-    portal_http: AsyncClient, portal_session: AsyncSession
-) -> None:
-    # Arrange
-    event = EventRecord(
-        event_name="Service",
-        event_date=datetime(2026, 11, 4, 6, tzinfo=UTC),
-        church_id=1,
-        church_ministry_id=1,
-    )
-    portal_session.add(event)
-    await portal_session.flush()
-    portal_session.add(
-        ExternalAccountRecord(
-            user_id=2, provider="telegram", external_user_id="42", verified_at=datetime.now(UTC)
-        )
-    )
-    await portal_session.commit()
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
-
-    # Act
-    created = await portal_http.post(
-        f"/api/v1/portal/events/{event.id}/role-slots",
-        json={"ministry_role_id": 1, "user_ministry_role_id": 1},
-    )
-    jobs = await claim_notifications(portal_session)
-
-    # Assert
-    assert created.status_code == 201
-    assert jobs[0].assignment_slot_id == created.json()["id"]
-    assert jobs[0].assignment_revision and len(jobs[0].assignment_revision) == 20
-    assert "4 ноября 2026, 10:00" in jobs[0].text
-    assert "T06:00" not in jobs[0].text and "Ваша роль: Vocal" in jobs[0].text
-
-
-async def test_assistant_shows_provider_error_without_losing_chat(
-    portal_http: AsyncClient,
-    portal_session: AsyncSession,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Arrange
-    from worship_bot.application.exceptions import PlanningProviderError
-    from worship_bot.infrastructure.models.portal import AssistantSessionRecord
-
-    async def unavailable(*args: Any, **kwargs: Any) -> None:
-        raise PlanningProviderError("Достигнут временный лимит OpenAI", "rate_limit_exceeded")
-
-    monkeypatch.setattr("worship_bot.api.routers.planning.generate_proposal", unavailable)
-    ticket = await SqlPortalRepository(portal_session).issue_login(1)
-    await portal_http.post("/api/v1/auth/exchange", json={"code": ticket.code})
-    created = await portal_http.post(
-        "/api/v1/portal/assistant/sessions", json={"ministry_id": 1, "month": "2026-11"}
-    )
-    session_id = created.json()["id"]
-
-    # Act
-    response = await portal_http.post(
-        f"/api/v1/portal/assistant/sessions/{session_id}/messages",
-        json={"message": "Составь расписание"},
-    )
-    record = await portal_session.get(AssistantSessionRecord, session_id)
-
-    # Assert
-    assert response.status_code == 503
-    assert "временный лимит" in response.json()["detail"]
-    assert record is not None and record.messages == [] and record.proposal is None

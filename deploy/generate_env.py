@@ -16,7 +16,6 @@ def main() -> None:
     )
     values = {
         "DATABASE_PASSWORD": secrets.token_hex(32),
-        "BOT_SERVICE_TOKEN": secrets.token_hex(32),
         "JWT_SECRET": secrets.token_hex(64),
         "VAPID_PRIVATE_KEY": base64.urlsafe_b64encode(private_bytes).rstrip(b"=").decode(),
         "VAPID_PUBLIC_KEY": base64.urlsafe_b64encode(public_bytes).rstrip(b"=").decode(),
